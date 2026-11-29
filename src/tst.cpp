@@ -1,0 +1,253 @@
+#include "cli_io.hpp"
+#include "elementary.hpp"
+
+#include <algorithm>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+
+namespace fs = std::filesystem;
+using namespace ts_tools;
+namespace {
+constexpr auto help = R"(tst - list or extract tracks from a TS, M2TS or broadcast MMTS file
+
+Usage: tst [--service NUMBER] INPUT [--list | --demux | SELECTOR OUTPUT ...]
+  tst recording.ts
+  tst recording.ts v: video.m2v a2: commentary.aac
+  tst recording.mmts v1:video.hevc a:audio.loas
+
+Selectors: 1:, 2:, ... in listing order, or v:, a:, s: and v2:, a2:, s2:, ...
+The output extension selects the elementary stream format. List tracks to see
+available extensions. Audio is extracted with its original timing (MVP).
+--demux extracts the first video and all supported audio and subtitle tracks.
+-h, --help    Show help
+)";
+
+struct Request {
+    char kind;
+    unsigned index;
+    fs::path path;
+};
+Request parse_request(std::string selector, fs::path path) {
+    char kind = 0;
+    if (!selector.empty() && std::string_view("vas").find(selector.front()) != std::string_view::npos) {
+        kind = selector.front();
+        selector.erase(0, 1);
+    }
+    unsigned index = kind && selector.empty() ? 1 : number(selector, std::numeric_limits<unsigned>::max());
+    if (!index) throw std::runtime_error("Track numbering starts at 1");
+    return {kind, index, std::move(path)};
+}
+
+struct Track {
+    StreamInfo info;
+    Format format;
+    unsigned absolute, by_type;
+};
+bool same_track(const StreamInfo& a, const StreamInfo& b) {
+    if (a.type != b.type || a.asset_type != b.asset_type || a.data_component != b.data_component ||
+        a.component_tag != b.component_tag) return false;
+    // A TS component tag can follow its stream to a new PID after a PMT change.
+    return a.pid == b.pid || (a.asset_type.empty() && a.component_tag >= 0);
+}
+struct Output {
+    fs::path path;
+    StreamInfo info;
+    OutputFile file;
+    ElementaryWriter writer;
+    Output(fs::path dest, const Track& t, std::string ext, Warning warn)
+        : path(std::move(dest)), info(t.info), file(path),
+          writer(t.format, std::move(ext), file.stream, std::move(warn)) {}
+};
+
+struct Catalog {
+    std::vector<Track> tracks;
+    std::string_view format;
+    uint16_t service;
+};
+
+Catalog scan_catalog(const fs::path& input, const TransportOptions& options, const Warning& warn) {
+    std::vector<Track> tracks;
+    std::map<uint16_t, size_t> probe_private;
+    ElementaryConsumer inventory{
+        [&](const std::vector<StreamInfo>& streams) {
+            probe_private.clear();
+            for (const auto& info : streams) {
+                auto it = std::find_if(tracks.begin(), tracks.end(), [&](const Track& t) { return same_track(t.info, info); });
+                if (it == tracks.end()) {
+                    tracks.push_back({info, identify(info), 0, 0});
+                    it = std::prev(tracks.end());
+                }
+                if (info.asset_type.empty() && info.type == 6 && it->format.kind == '?')
+                    probe_private.emplace(info.pid, size_t(it - tracks.begin()));
+            }
+        },
+        [&](uint16_t pid) { return probe_private.contains(pid); },
+        [&](uint16_t pid, Bytes bytes) {
+            auto& f = tracks[probe_private.at(pid)].format;
+            if (f.kind != '?') return;
+            if (is_b24(bytes)) f = {'s', "ARIB B24", ".b24"};
+            else if (find_ttml(bytes, true)) f = {'s', "TTML PES payload", ".bin"};
+        }};
+    // The subtitle asset sometimes first appears several MPT versions into a real recording.
+    // Discover across the recording so listing and extraction resolve exactly the same selectors.
+    Demuxer reader(options, warn, {}, &inventory);
+    reader.read(input);
+    if (tracks.empty()) throw std::runtime_error("No matching program or tracks found");
+    if (reader.packet_size() < 0)
+        std::sort(tracks.begin(), tracks.end(), [](const Track& a, const Track& b) { return a.info.pid < b.info.pid; });
+    std::map<char, unsigned> counts;
+    unsigned count = 0;
+    for (auto& t : tracks) {
+        t.absolute = ++count;
+        t.by_type = ++counts[t.format.kind];
+    }
+    const char* name = reader.packet_size() < 0 ? "MMTS" : reader.packet_size() == 192 ? "M2TS" : "TS";
+    return {std::move(tracks), name, reader.service().value()};
+}
+
+void list_tracks(const std::vector<Track>& tracks) {
+    for (const auto& t : tracks) {
+        std::cout << t.absolute << ": ";
+        if (t.format.kind != '?') std::cout << t.format.kind << t.by_type << ": ";
+        std::cout << t.format.name << (t.info.asset_type.empty() ? " PID 0x" : " packet ID 0x")
+                  << std::hex << t.info.pid;
+        if (t.info.asset_type.empty()) std::cout << " type 0x" << unsigned(t.info.type);
+        else std::cout << " asset " << t.info.asset_type;
+        std::cout << std::dec;
+        for (auto ext : suffixes(t.format)) std::cout << ' ' << ext;
+        std::cout << '\n';
+    }
+}
+
+using Outputs = std::vector<std::unique_ptr<Output>>;
+
+Outputs plan_outputs(const fs::path& input, const std::vector<Track>& tracks,
+                     std::vector<Request> requests, bool automatic, const Warning& warn) {
+    Outputs outputs;
+    if (automatic) {
+        for (const auto& t : tracks) {
+            if (t.format.suffix.empty()) {
+                std::cerr << "Skipping unsupported track " << t.absolute << '\n';
+                continue;
+            }
+            if (t.format.kind == 'v' && t.by_type > 1) continue;
+            auto path = input.parent_path() / input.stem();
+            path += "." + std::to_string(t.absolute) + std::string(t.format.suffix);
+            requests.push_back({0, t.absolute, path});
+        }
+        if (requests.empty()) throw std::runtime_error("No supported tracks to extract");
+    }
+    bool has_audio = false;
+    for (const auto& r : requests) {
+        const auto it = std::find_if(tracks.begin(), tracks.end(), [&](const Track& t) {
+            return r.kind ? t.format.kind == r.kind && t.by_type == r.index : t.absolute == r.index;
+        });
+        if (it == tracks.end()) throw std::runtime_error("No matching track for output: " + utf8(r.path));
+        auto ext = utf8(r.path.extension());
+        for (char& c : ext) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+        if (auto error = conversion_error(it->format, ext); !error.empty()) throw std::runtime_error(error);
+        if (same_path(input, r.path) || fs::is_directory(r.path))
+            throw std::runtime_error("Invalid output destination: " + utf8(r.path));
+        for (const auto& o : outputs)
+            if (same_path(o->path, r.path)) throw std::runtime_error("Duplicate output: " + utf8(r.path));
+        auto out = std::make_unique<Output>(r.path, *it, ext, warn);
+        outputs.push_back(std::move(out));
+        has_audio |= it->format.kind == 'a';
+    }
+    if (has_audio) std::cerr << "Audio timing: original frames, delay compensation is not implemented.\n";
+    return outputs;
+}
+
+void extract_media(const fs::path& input, const TransportOptions& options, Outputs& outputs, const Warning& warn) {
+    std::map<uint16_t, std::vector<Output*>> routes;
+    auto bind = [&](const std::vector<StreamInfo>& streams) {
+        routes.clear();
+        for (const auto& out : outputs) {
+            bool matched = false;
+            for (const auto& info : streams) {
+                if (!same_track(out->info, info)) continue;
+                if (matched) throw std::runtime_error("Ambiguous track identity for " + utf8(out->path));
+                routes[info.pid].push_back(out.get());
+                matched = true;
+            }
+        }
+    };
+    ElementaryConsumer media{bind,
+        [&](uint16_t pid) { return routes.contains(pid); },
+        [&](uint16_t pid, Bytes bytes) { for (auto* o : routes.at(pid)) o->writer.write(bytes); },
+        [&](uint16_t pid) {
+            if (const auto it = routes.find(pid); it != routes.end())
+                for (auto* o : it->second) o->writer.reset();
+        }};
+    Demuxer extract(options, warn, {}, &media);
+    extract.read(input);
+}
+
+int run(const std::vector<std::string>& args) {
+    TransportOptions options;
+    bool flags = true, automatic = false, list = false;
+    std::vector<std::string> positional;
+    for (size_t i = 1; i < args.size(); ++i) {
+        const auto& arg = args[i];
+        if (!flags || !arg.starts_with('-')) positional.push_back(arg);
+        else if (arg == "--") flags = false;
+        else if (arg == "-h" || arg == "--help") { std::cout << help; return 0; }
+        else if (arg == "--list") list = true;
+        else if (arg == "--demux") automatic = true;
+        else if (arg == "--service" || arg.starts_with("--service=")) {
+            if (arg == "--service" && ++i == args.size()) throw std::runtime_error("Missing --service value");
+            options.service = static_cast<uint16_t>(number(arg == "--service" ? args[i] : arg.substr(10), 65535));
+        } else throw std::runtime_error("Unknown option: " + arg);
+    }
+    if (positional.empty()) { std::cout << help; return 1; }
+    const fs::path input = path_from_utf8(positional[0]);
+    if (!fs::is_regular_file(input)) throw std::runtime_error("Expected a regular TS/M2TS/MMTS input: " + utf8(input));
+    std::vector<Request> requests;
+    for (size_t i = 1; i < positional.size(); ++i) {
+        const auto& arg = positional[i];
+        const auto colon = arg.find(':');
+        if (colon == arg.npos) throw std::runtime_error("Expected track selector: " + arg);
+        std::string path = arg.substr(colon + 1);
+        if (path.empty()) {
+            if (++i == positional.size()) throw std::runtime_error("Missing output for " + arg);
+            path = positional[i];
+        }
+        requests.push_back(parse_request(arg.substr(0, colon), path_from_utf8(path)));
+    }
+    if ((automatic && list) || (!requests.empty() && (automatic || list)))
+        throw std::runtime_error("Choose one of --list, --demux, or explicit outputs");
+
+    unsigned warnings = 0;
+    Warning warn = [&](const std::string& message) {
+        if (++warnings <= 16) std::cerr << "warning: " << message << '\n';
+        else if (warnings == 17) std::cerr << "warning: further messages suppressed\n";
+    };
+    const bool extracting = automatic || !requests.empty();
+    const Catalog catalog = scan_catalog(input, options, extracting ? Warning([](const std::string&) {}) : warn);
+    std::cout << catalog.format << " service " << catalog.service << '\n';
+    if (!extracting) {
+        list_tracks(catalog.tracks);
+        if (warnings) std::cerr << warnings << " reader warning(s)\n";
+        return 0;
+    }
+    auto outputs = plan_outputs(input, catalog.tracks, std::move(requests), automatic, warn);
+    extract_media(input, options, outputs, warn);
+    for (const auto& o : outputs) o->writer.finish();
+    for (const auto& o : outputs)
+        if (!automatic && !o->writer.bytes_written()) throw std::runtime_error("No complete media units for " + utf8(o->path));
+    for (const auto& o : outputs) {
+        if (!o->writer.bytes_written()) {
+            warn("No complete media units for " + utf8(o->path));
+            continue;
+        }
+        o->file.commit();
+        std::cout << utf8(o->path) << " (" << o->writer.bytes_written() << " bytes)\n";
+    }
+    if (warnings) std::cerr << warnings << " reader/writer warning(s)\n";
+    return warnings ? 2 : 0;
+}
+}
+
+TS_TOOLS_MAIN(run)

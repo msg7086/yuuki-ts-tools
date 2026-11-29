@@ -1,0 +1,54 @@
+# TS Tools
+
+`tst` 从本地 TS、M2TS、MMTS 录制中列轨并拆流。`ts2ass` 从这些录制中提取广播字幕，支持批量导出 ASS。两个命令共享 TS Tools 的传输读取器和输出文件管理。运行时无需 FFmpeg。
+
+## 构建
+
+需要 C++20、CMake 3.20+ 和 Git。首次配置会获取固定版本的 libaribcaption，TinyXML2 随源码提供。已有 libaribcaption 源码时，可以在配置时加 `-DFETCHCONTENT_SOURCE_DIR_ARIBCAPTION=/path/to/libaribcaption`。版本和许可见[依赖说明](third_party/README.md)。
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel 4
+```
+
+默认构建生成 `tst`、`ts2ass`，Windows 下带 `.exe`。单配置生成器使用 `build/`，Visual Studio 等多配置生成器使用 `build/Release/`。
+
+## 列轨和拆流
+
+```sh
+tst recording.ts
+tst recording.ts v: picture.m2v a2: sound.aac
+tst recording.m2ts --service 101 v1: picture.hevc
+tst recording.mmts v: picture.h265 a: sound.aac
+tst recording.mmts a:sound.loas
+tst recording.ts --demux
+```
+
+默认选择首个节目，可用 `--service` 指定。绝对编号、`v:`、`a:`、`s:` 均从 1 开始，`v:` 等价于 `v1:`。列表给出每轨可用的输出后缀。手动拆流按输出文件后缀选择格式，后缀大小写不敏感。例如对 HEVC 轨请求 `.mp4` 时，会得到 `Unsupported conversion: HEVC -> .mp4. Supported extensions: .hevc .h265`。
+
+| 输入轨道 | 可用输出后缀 |
+| --- | --- |
+| TS/M2TS MPEG-1 / MPEG-2 视频 | 分别为 `.m1v` / `.m2v` |
+| TS/M2TS AVC | `.h264`、`.avc` |
+| TS/M2TS HEVC，或广播 MMTS `hev1`（4 字节 NAL 长度、带内参数集） | `.hevc`、`.h265`，输出 Annex B |
+| TS/M2TS MPEG 音频、ADTS AAC、类型 0x81 的 AC-3 | 分别为 `.mpa`、`.aac`、`.ac3` |
+| TS/M2TS LOAS/LATM AAC | `.loas` 原载荷；支持的 AAC-LC 配置也可写为 `.aac`（ADTS） |
+| 广播 MMTS `mp4a`，包含单节目、单层、单子帧的 LATM v0 AAC-LC | `.loas`、`.aac`（ADTS） |
+| TS/M2TS ARIB B24、TTML、PGS | B24 写 `.b24`；TTML 写 `.bin`；PGS 段载荷写 `.pgs` |
+| MMTS `stpp` | `.bin`，依次写完整原始字幕样本（含广播样本头） |
+
+`--demux` 在输入目录中生成 `文件主名.绝对轨号.后缀`，选择首条视频和全部支持的音频、字幕。未知轨道会显示在列表中。缺少可写单元时，显式选择会报错，自动选择会点名跳过空轨。成功写出会替换同名目标。退出码 1 表示请求失败，2 表示已完成提取流程并有读取或写出警告。截断的录制即使留下可用文件也可能返回 2。
+
+音频拆流保留原始帧时序，按所选后缀写出封装。输出文件名采用用户指定的名称或上述自动命名规则。
+
+## 字幕导出
+
+```sh
+ts2ass recording.ts
+ts2ass -f -k recording.mmts -o episode.ass
+ts2ass recording.m2ts --list
+ts2ass --service 101 --pid 0x130 recording.ts --trace timing.csv
+ts2ass episode01.ts episode02.m2ts episode03.mmts
+```
+
+默认每个输入生成一份 `.kingyubi.ass`。`-f` 保留格式，`-k` 保留 TTML 文档时间。批量逐文件执行，单个失败会继续处理后续文件。`-o` 和 `--trace` 仅接受单输入。所有原有选项见 `ts2ass --help`。

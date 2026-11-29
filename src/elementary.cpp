@@ -1,0 +1,187 @@
+#include "elementary.hpp"
+#include <algorithm>
+#include <ostream>
+#include <stdexcept>
+#include <utility>
+
+namespace ts_tools {
+Format identify(const StreamInfo& info) {
+    if (!info.asset_type.empty()) {
+        const auto& t = info.asset_type;
+        if (t == "hev1") return {'v', "HEVC", ".hevc", Framing::nal_lengths};
+        if (t == "hvc1") return {'v', "HEVC (out-of-band configuration)", ""};
+        if (t == "mp4a") return {'a', "MPEG-4 audio (broadcast LATM)", ".loas", Framing::latm_element};
+        if (t == "stpp") return {'s', "TTML subtitle samples", ".bin", Framing::mmt_sample};
+        return {'?', "unsupported asset", ""};
+    }
+    switch (info.type) {
+    case 0x01: return {'v', "MPEG-1 video", ".m1v"};
+    case 0x02: return {'v', "MPEG-2 video", ".m2v"};
+    case 0x1b: return {'v', "AVC", ".h264"};
+    case 0x24: return {'v', "HEVC", ".hevc"};
+    case 0x03: case 0x04: return {'a', "MPEG audio", ".mpa"};
+    case 0x0f: return {'a', "AAC (ADTS)", ".aac"};
+    case 0x11: return {'a', "AAC (LOAS/LATM)", ".loas", Framing::loas};
+    case 0x81: return {'a', "AC-3", ".ac3"};
+    case 0x90: return {'s', "PGS segment payload", ".pgs"};
+    case 0x06:
+        if (info.data_component == 0x08 || info.data_component == 0x12)
+            return {'s', "ARIB B24", ".b24"};
+        if (info.data_component == 0x20) return {'s', "ARIB TTML payload", ".bin"};
+    }
+    return {'?', "unsupported stream", ""};
+}
+
+std::vector<std::string_view> suffixes(Format f) {
+    if (f.suffix.empty()) return {};
+    std::vector<std::string_view> result{f.suffix};
+    if (f.suffix == ".hevc") result.push_back(".h265");
+    if (f.suffix == ".h264") result.push_back(".avc");
+    if (f.framing == Framing::latm_element || f.framing == Framing::loas) result.push_back(".aac");
+    return result;
+}
+
+std::string conversion_error(Format f, std::string_view suffix) {
+    auto allowed = suffixes(f);
+    if (std::find(allowed.begin(), allowed.end(), suffix) != allowed.end()) return {};
+    std::string message = "Unsupported conversion: " + std::string(f.name) + " -> " +
+                          (suffix.empty() ? "(no extension)" : std::string(suffix)) + ". Supported extensions:";
+    if (allowed.empty()) message += " none for this track";
+    for (auto ext : allowed) { message += ' '; message += ext; }
+    return message;
+}
+
+namespace {
+class Bits {
+public:
+    explicit Bits(Bytes bytes) : bytes_(bytes) {}
+    unsigned get(unsigned count) {
+        if (count > remaining()) throw std::runtime_error("Truncated LATM AudioMuxElement");
+        unsigned value = 0;
+        while (count) {
+            const unsigned available = 8 - unsigned(pos_ % 8);
+            const unsigned take = std::min(count, available);
+            value = (value << take) | ((bytes_[pos_ / 8] >> (available - take)) & ((1u << take) - 1));
+            pos_ += take;
+            count -= take;
+        }
+        return value;
+    }
+    size_t remaining() const { return bytes_.size() * 8 - pos_; }
+private:
+    Bytes bytes_;
+    size_t pos_ = 0;
+};
+}
+
+ElementaryWriter::ElementaryWriter(Format format, std::string suffix, std::ostream& out, Warning warning)
+    : format_(format), suffix_(std::move(suffix)), out_(out), warning_(std::move(warning)) {
+    if (auto message = conversion_error(format_, suffix_); !message.empty()) throw std::runtime_error(message);
+}
+
+void ElementaryWriter::put(Bytes data) {
+    out_.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    if (!out_) throw std::runtime_error("Elementary stream write failed");
+    bytes_ += data.size();
+}
+
+void ElementaryWriter::write_nals(Bytes sample) {
+    constexpr uint8_t start[] = {0, 0, 0, 1};
+    while (!sample.empty()) {
+        if (sample.size() < 4) throw std::runtime_error("Truncated MMT NAL length");
+        const size_t length = (uint32_t(sample[0]) << 24) | (uint32_t(sample[1]) << 16) |
+                              (uint32_t(sample[2]) << 8) | sample[3];
+        sample = sample.subspan(4);
+        if (length < 2 || length > sample.size()) throw std::runtime_error("Invalid MMT HEVC NAL size");
+        put(start);
+        put(sample.first(length));
+        sample = sample.subspan(length);
+    }
+}
+
+void ElementaryWriter::write_latm(Bytes sample) {
+    if (sample.empty() || sample.size() > 8191) throw std::runtime_error("Invalid LOAS element size");
+    Bits b(sample);
+    auto unsupported = [&](const char* reason) {
+        const char* allowed = format_.framing == Framing::loas ? ".loas" : "none for this profile";
+        return std::runtime_error(std::string(reason) + " converting to " + suffix_ + ". Supported extensions: " + allowed);
+    };
+    if (b.get(1) == 0) {
+        if (b.get(1) || !b.get(1) || b.get(6) || b.get(4) || b.get(3))
+            throw unsupported("Unsupported LATM multiplex configuration");
+        AudioConfig c{b.get(5), b.get(4), b.get(4)};
+        if (c.object_type != 2 || c.frequency >= 13 || !c.channels || c.channels > 7 || b.get(3))
+            throw unsupported("Unsupported LATM audio configuration (expected AAC-LC)");
+        if (b.get(3)) throw unsupported("Unsupported LATM frame length type");
+        b.get(8); // latmBufferFullness
+        if (b.get(1)) throw unsupported("Unsupported LATM other data");
+        if (b.get(1)) b.get(8); // crcCheckSum
+        config_ = c;
+    } else if (!config_) {
+        if (!missing_config_reported_) warning_("Leading LATM element skipped before first StreamMuxConfig");
+        missing_config_reported_ = true;
+        return;
+    }
+    size_t length = 0;
+    unsigned chunk;
+    do { chunk = b.get(8); length += chunk; } while (chunk == 255);
+    if (!length || length > b.remaining() / 8 || b.remaining() - length * 8 >= 8)
+        throw std::runtime_error("Invalid LATM payload length");
+    if (suffix_ == ".loas") {
+        const uint8_t header[] = {0x56, uint8_t(0xe0 | (sample.size() >> 8)), uint8_t(sample.size())};
+        put(header);
+        put(sample);
+        return;
+    }
+    const size_t total = 7 + length;
+    if (total > 8191) throw std::runtime_error("AAC payload exceeds ADTS frame size");
+    const auto& c = *config_;
+    const uint8_t header[] = {0xff, 0xf1, uint8_t(((c.object_type - 1) << 6) | (c.frequency << 2) | (c.channels >> 2)),
+                              uint8_t((c.channels << 6) | (total >> 11)), uint8_t(total >> 3),
+                              uint8_t((total << 5) | 31), 0xfc};
+    std::vector<uint8_t> data(length);
+    for (auto& byte : data) byte = static_cast<uint8_t>(b.get(8));
+    put(header);
+    put(data);
+}
+
+void ElementaryWriter::write(Bytes unit) {
+    switch (format_.framing) {
+    case Framing::nal_lengths: write_nals(unit); break;
+    case Framing::latm_element: write_latm(unit); break;
+    case Framing::loas:
+        if (suffix_ == ".aac") convert_loas(unit);
+        else put(unit);
+        break;
+    default: put(unit); break;
+    }
+}
+
+void ElementaryWriter::convert_loas(Bytes pes) {
+    pending_loas_.insert(pending_loas_.end(), pes.begin(), pes.end());
+    Bytes input = pending_loas_;
+    while (input.size() >= 3) {
+        if (input[0] != 0x56 || (input[1] & 0xe0) != 0xe0) {
+            if (loas_synced_) throw std::runtime_error("Lost LOAS synchronization converting to .aac. Supported passthrough: .loas");
+            input = input.subspan(1);
+            continue;
+        }
+        const size_t size = (size_t(input[1] & 31) << 8) | input[2];
+        if (input.size() < 3 + size) break;
+        write_latm(input.subspan(3, size));
+        loas_synced_ = true;
+        input = input.subspan(3 + size);
+    }
+    pending_loas_.erase(pending_loas_.begin(), pending_loas_.end() - input.size());
+}
+
+void ElementaryWriter::finish() {
+    if (!pending_loas_.empty()) warning_("Incomplete trailing LOAS frame discarded");
+}
+
+void ElementaryWriter::reset() {
+    pending_loas_.clear();
+    loas_synced_ = false;
+    config_.reset();
+}
+}
