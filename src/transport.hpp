@@ -48,6 +48,7 @@ struct TransportOptions {
     std::optional<uint16_t> service, pid;
     int packet_size = 0; // auto, 188, 192, or -1 for variable-length MMTS/TLV
     StreamCheck* check = nullptr;
+    std::vector<StreamInfo> initial_ts_av = {};
 };
 
 // Each valid program table updates the routing before its payload is delivered.
@@ -72,6 +73,7 @@ public:
     [[nodiscard]] uint64_t packets_read() const { return packets_read_; }
     [[nodiscard]] int packet_size() const { return packet_size_; }
     [[nodiscard]] unsigned segment() const { return segment_; }
+    [[nodiscard]] const std::vector<StreamInfo>& initial_ts_av() const { return initial_ts_av_; }
 
 private:
     friend class StreamCheck;
@@ -100,6 +102,10 @@ private:
     uint64_t bytes_read_ = 0, packets_read_ = 0;
     int packet_size_ = 0;
     int pmt_version_ = -1;
+    std::vector<StreamInfo> initial_ts_av_;
+    bool allow_preroll_ = true;
+    std::optional<uint16_t> initial_tsid_;
+    uint64_t packet_offset_ = 0;
     struct CheckedProgram { uint16_t service; int version = -1; std::vector<StreamInfo> streams = {}; };
     std::map<uint16_t, CheckedProgram> checked_pmts_;
     std::map<unsigned, std::vector<std::pair<uint16_t, uint16_t>>> pat_parts_;

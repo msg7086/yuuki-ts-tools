@@ -67,6 +67,7 @@ struct Catalog {
     std::vector<Track> tracks;
     std::string_view format;
     uint16_t service;
+    std::vector<StreamInfo> initial_ts_av;
 };
 
 Catalog scan_catalog(const fs::path& input, const TransportOptions& options, const Warning& warn) {
@@ -106,7 +107,7 @@ Catalog scan_catalog(const fs::path& input, const TransportOptions& options, con
         t.by_type = ++counts[t.format.kind];
     }
     const char* name = reader.packet_size() < 0 ? "MMTS" : reader.packet_size() == 192 ? "M2TS" : "TS";
-    return {std::move(tracks), name, reader.service().value()};
+    return {std::move(tracks), name, reader.service().value(), reader.initial_ts_av()};
 }
 
 void list_tracks(const std::vector<Track>& tracks) {
@@ -246,6 +247,7 @@ int run(const std::vector<std::string>& args) {
         return damaged ? 2 : 0;
     }
     auto outputs = plan_outputs(input, catalog.tracks, std::move(requests), automatic, warn);
+    options.initial_ts_av = catalog.initial_ts_av;
     extract_media(input, options, outputs, warn);
     for (const auto& o : outputs) o->writer.finish();
     for (const auto& o : outputs)

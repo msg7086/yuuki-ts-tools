@@ -84,6 +84,12 @@ Demuxer::Demuxer(TransportOptions options, Warning warning,
                  std::function<void(const CaptionPacket&)> on_caption, ElementaryConsumer* media)
     : options_(options), warning_(std::move(warning)), on_caption_(std::move(on_caption)), media_(media) {
     kinds_[0] = Kind::section;
+    if (media_ && !options_.initial_ts_av.empty()) {
+        streams_ = options_.initial_ts_av;
+        media_->catalog(streams_);
+        for (const auto& s : streams_)
+            if (media_->selected(s.pid)) kinds_[s.pid] = Kind::elementary;
+    }
     if (options_.check) warning_ = [this](const std::string& message) {
         options_.check->event(message.c_str(), check_offset_, check_pid_);
     };
@@ -141,6 +147,7 @@ void Demuxer::read(const std::filesystem::path& path) {
         while (pos + stride <= size) {
             if (buffer[pos + prefix] != 0x47 || lost_sync) {
                 if (!lost_sync) {
+                    allow_preroll_ = false;
                     if (options_.check) {
                         options_.check->event("TS_SYNC_LOSS", base + pos);
                         options_.check->reset();
@@ -193,6 +200,7 @@ void Demuxer::reset_media(uint16_t pid) {
 }
 
 void Demuxer::packet(Bytes b, uint64_t offset, std::optional<uint32_t> arrival) {
+    packet_offset_ = offset;
     if (arrival) {
         ats_ = unwrap_time(*arrival, uint64_t{1} << 30, 27000000, ats_);
         if (!ats_origin_) ats_origin_ = ats_;
@@ -336,17 +344,23 @@ void Demuxer::section(uint16_t pid, Bytes b) {
     if (!(b[5] & 1)) return;
     if (pid == 0 && b[0] == 0) {
         if (options_.check) { check_pat(b); return; }
+        if (initial_tsid_ && *initial_tsid_ != be16(b, 3)) allow_preroll_ = false;
+        initial_tsid_ = be16(b, 3);
+        bool matched = false;
         for (size_t i = 8; i + 4 <= b.size() - 4; i += 4) {
             const uint16_t service = be16(b, i), pmt = be16(b, i + 2) & 0x1fff;
             if (!service || (options_.service && service != *options_.service) || (service_ && service != *service_)) continue;
             service_ = service;
+            matched = true;
             if (pmt_pid_ != pmt) {
+                if (pmt_pid_) allow_preroll_ = false;
                 if (pmt_pid_) { kinds_[*pmt_pid_] = Kind::skip; assembly_[*pmt_pid_].clear(); }
                 assembly_[pmt].clear(); assembly_[pmt].cc = -1;
                 pmt_pid_ = pmt; pmt_version_ = -1; kinds_[pmt] = Kind::section;
             }
             break;
         }
+        if (!matched && !b[6] && !b[7]) allow_preroll_ = false;
     } else if (b[0] == 2 && (options_.check ? checked_pmts_.contains(pid) :
                              (pmt_pid_ && pid == *pmt_pid_ && be16(b, 3) == service_))) {
         if (b.size() < 16) { warning_("Invalid PMT length"); return; }
@@ -380,6 +394,14 @@ void Demuxer::section(uint16_t pid, Bytes b) {
             return;
         }
         const uint16_t next_pcr = be16(b, 8) & 0x1fff;
+        // On the second pass, complete A/V PES may precede the recording's first PMT.
+        // Seed only from the first nearby validated table, never from a later PID remap.
+        if (allow_preroll_) {
+            if (packet_offset_ <= 2 * 1024 * 1024)
+                for (const auto& s : streams)
+                    if (is_audio(s.type) || is_video(s.type)) initial_ts_av_.push_back(s);
+            allow_preroll_ = false;
+        }
         auto next_kinds = kinds_;
         for (const auto& old : streams_) next_kinds[old.pid] = Kind::skip;
         if (media_) {
