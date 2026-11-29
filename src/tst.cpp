@@ -1,4 +1,5 @@
 #include "cli_io.hpp"
+#include "check.hpp"
 #include "elementary.hpp"
 
 #include <algorithm>
@@ -21,6 +22,7 @@ Selectors: 1:, 2:, ... in listing order, or v:, a:, s: and v2:, a2:, s2:, ...
 The output extension selects the elementary stream format. List tracks to see
 available extensions. Audio is extracted with its original timing (MVP).
 --demux extracts the first video and all supported audio and subtitle tracks.
+--check scans all TS/M2TS PIDs for transport damage, alone or with extraction.
 -h, --help    Show help
 )";
 
@@ -187,7 +189,7 @@ void extract_media(const fs::path& input, const TransportOptions& options, Outpu
 
 int run(const std::vector<std::string>& args) {
     TransportOptions options;
-    bool flags = true, automatic = false, list = false;
+    bool flags = true, automatic = false, list = false, check = false;
     std::vector<std::string> positional;
     for (size_t i = 1; i < args.size(); ++i) {
         const auto& arg = args[i];
@@ -195,6 +197,7 @@ int run(const std::vector<std::string>& args) {
         else if (arg == "--") flags = false;
         else if (arg == "-h" || arg == "--help") { std::cout << help; return 0; }
         else if (arg == "--list") list = true;
+        else if (arg == "--check") check = true;
         else if (arg == "--demux") automatic = true;
         else if (arg == "--service" || arg.starts_with("--service=")) {
             if (arg == "--service" && ++i == args.size()) throw std::runtime_error("Missing --service value");
@@ -225,12 +228,22 @@ int run(const std::vector<std::string>& args) {
         else if (warnings == 17) std::cerr << "warning: further messages suppressed\n";
     };
     const bool extracting = automatic || !requests.empty();
+    bool damaged = false;
+    if (check) {
+        StreamCheck report(std::cerr);
+        auto checking = options;
+        checking.check = &report;
+        Demuxer reader(checking, warn, {});
+        reader.read(input);
+        damaged = report.summary(std::cout);
+        if (!extracting && !list) return damaged ? 2 : 0;
+    }
     const Catalog catalog = scan_catalog(input, options, extracting ? Warning([](const std::string&) {}) : warn);
     std::cout << catalog.format << " service " << catalog.service << '\n';
     if (!extracting) {
         list_tracks(catalog.tracks);
         if (warnings) std::cerr << warnings << " reader warning(s)\n";
-        return 0;
+        return damaged ? 2 : 0;
     }
     auto outputs = plan_outputs(input, catalog.tracks, std::move(requests), automatic, warn);
     extract_media(input, options, outputs, warn);
@@ -246,7 +259,7 @@ int run(const std::vector<std::string>& args) {
         std::cout << utf8(o->path) << " (" << o->writer.bytes_written() << " bytes)\n";
     }
     if (warnings) std::cerr << warnings << " reader/writer warning(s)\n";
-    return warnings ? 2 : 0;
+    return warnings || damaged ? 2 : 0;
 }
 }
 

@@ -43,9 +43,11 @@ struct StreamInfo {
     bool operator==(const StreamInfo&) const = default;
 };
 
+class StreamCheck;
 struct TransportOptions {
     std::optional<uint16_t> service, pid;
     int packet_size = 0; // auto, 188, 192, or -1 for variable-length MMTS/TLV
+    StreamCheck* check = nullptr;
 };
 
 // Each valid program table updates the routing before its payload is delivered.

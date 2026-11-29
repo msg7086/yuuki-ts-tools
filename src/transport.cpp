@@ -1,5 +1,6 @@
 #include "transport.hpp"
 #include "mmts.hpp"
+#include "check.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -105,6 +106,7 @@ void Demuxer::read(const std::filesystem::path& path) {
         if (!packet_size_) {
             const Bytes initial(buffer.data(), size);
             if (options_.packet_size == -1 || (options_.packet_size == 0 && probe_mmts(initial))) {
+                if (options_.check) throw std::runtime_error("MMTS integrity checks are not supported yet");
                 packet_size_ = -1;
                 auto result = read_mmts(input, initial, options_, warning_, on_caption_, media_);
                 streams_ = std::move(result.streams); service_ = result.service;
@@ -126,14 +128,21 @@ void Demuxer::read(const std::filesystem::path& path) {
                 if (packet_size_) break;
             }
             if (!packet_size_) throw std::runtime_error("No TS/M2TS/MMTS synchronization found in first input block");
-            if (pos) warning_("Skipped leading bytes before TS synchronization");
+            if (pos && options_.check) {
+                const bool loss = pos >= static_cast<size_t>(packet_size_);
+                options_.check->event(loss ? "TS_SYNC_LOSS" : "TS_LEADING_BYTES", 0, -1, loss);
+            }
+            else if (pos) warning_("Skipped leading bytes before TS synchronization");
         }
         const size_t stride = static_cast<size_t>(packet_size_);
         const size_t prefix = stride == 192 ? 4 : 0;
         while (pos + stride <= size) {
             if (buffer[pos + prefix] != 0x47 || lost_sync) {
                 if (!lost_sync) {
-                    warning_("TS synchronization lost at byte " + std::to_string(base + pos));
+                    if (options_.check) {
+                        options_.check->event("TS_SYNC_LOSS", base + pos);
+                        options_.check->reset();
+                    } else warning_("TS synchronization lost at byte " + std::to_string(base + pos));
                     for (auto& [pid, a] : assembly_) { reset_media(pid); a.clear(); a.cc = -1; }
                     lost_sync = true;
                 }
@@ -148,7 +157,9 @@ void Demuxer::read(const std::filesystem::path& path) {
             std::optional<uint32_t> arrival;
             if (prefix) arrival = ((uint32_t(buffer[pos]) << 24) | (uint32_t(buffer[pos + 1]) << 16) |
                                    (uint32_t(buffer[pos + 2]) << 8) | buffer[pos + 3]) & 0x3fffffff;
-            packet(Bytes(buffer.data() + pos + prefix, 188), base + pos, arrival);
+            const Bytes bytes(buffer.data() + pos + prefix, 188);
+            if (options_.check) options_.check->packet(bytes, base + pos);
+            else packet(bytes, base + pos, arrival);
             ++packets_read_;
             pos += stride;
         }
@@ -156,7 +167,8 @@ void Demuxer::read(const std::filesystem::path& path) {
         if (remaining) std::memmove(buffer.data(), buffer.data() + pos, remaining);
         base += pos;
     }
-    if (remaining) warning_("Incomplete trailing TS packet ignored");
+    if (remaining && options_.check) options_.check->event("TS_TRAILING_BYTES", base, -1, false);
+    else if (remaining) warning_("Incomplete trailing TS packet ignored");
     for (auto& [pid, a] : assembly_) {
         if (!a.collecting || a.data.empty()) continue;
         if (kinds_[pid] != Kind::av && a.expected && *a.expected == 0) emit_pes(pid, a);
