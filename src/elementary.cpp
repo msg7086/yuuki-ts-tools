@@ -5,6 +5,37 @@
 #include <utility>
 
 namespace ts_tools {
+std::optional<AdtsHeader> adts_header(Bytes b) {
+    static constexpr unsigned rates[]{96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350};
+    if (b.size() < 7 || b[0] != 0xff || (b[1] & 0xf6) != 0xf0) return {};
+    const unsigned index = (b[2] >> 2) & 15;
+    const unsigned length = ((b[3] & 3u) << 11) | (unsigned(b[4]) << 3) | (b[5] >> 5);
+    if (index >= std::size(rates) || length <= ((b[1] & 1) ? 7u : 9u)) return {};
+    return AdtsHeader{length, rates[index], ((b[2] & 1u) << 2) | (b[3] >> 6),
+                      1024u * (1 + (b[6] & 3)), unsigned(b[2] >> 6) + 1};
+}
+
+std::string stream_properties(const StreamInfo& info, Bytes data) {
+    if (info.type == 0x0f) {
+        if (auto a = adts_header(data)) {
+            auto result = std::to_string(a->rate) + " Hz";
+            if (a->channels) result += ", " + std::to_string(a->channels == 7 ? 8 : a->channels) + " ch";
+            return result;
+        }
+    } else if (info.type == 2) {
+        static constexpr uint8_t start[]{0, 0, 1, 0xb3};
+        auto pos = std::search(data.begin(), data.end(), std::begin(start), std::end(start));
+        if (data.end() - pos >= 8) {
+            const unsigned width = (pos[4] << 4) | (pos[5] >> 4), height = ((pos[5] & 15) << 8) | pos[6];
+            static constexpr const char* rates[]{"", "24000/1001", "24", "25", "30000/1001", "30", "50", "60000/1001", "60"};
+            const unsigned rate = pos[7] & 15;
+            if (width && height && rate && rate < std::size(rates))
+                return std::to_string(width) + "x" + std::to_string(height) + ", base rate " + rates[rate];
+        }
+    }
+    return {};
+}
+
 Format identify(const StreamInfo& info) {
     if (!info.asset_type.empty()) {
         const auto& t = info.asset_type;

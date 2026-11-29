@@ -8,6 +8,7 @@ constexpr Time long_ntp_period = (1LL << 32) * 1000000;
 // Place an NTP time (microseconds) in the wrap cycle nearest to a known observation.
 Time ntp_near(Time time, Time observation, Time period);
 struct MmtsResult {
+    std::set<uint16_t> services;
     std::vector<StreamInfo> streams;
     std::optional<uint16_t> service;
     std::optional<Time> origin, end;

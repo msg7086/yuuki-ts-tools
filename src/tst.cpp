@@ -46,6 +46,7 @@ struct Track {
     StreamInfo info;
     Format format;
     unsigned absolute, by_type;
+    std::string properties = {};
 };
 bool same_track(const StreamInfo& a, const StreamInfo& b) {
     if (a.type != b.type || a.asset_type != b.asset_type || a.data_component != b.data_component ||
@@ -68,30 +69,36 @@ struct Catalog {
     std::string_view format;
     uint16_t service;
     std::vector<StreamInfo> initial_ts_av;
+    std::set<uint16_t> services;
 };
 
 Catalog scan_catalog(const fs::path& input, const TransportOptions& options, const Warning& warn) {
     std::vector<Track> tracks;
-    std::map<uint16_t, size_t> probe_private;
+    std::map<uint16_t, size_t> probing;
     ElementaryConsumer inventory{
         [&](const std::vector<StreamInfo>& streams) {
-            probe_private.clear();
+            probing.clear();
             for (const auto& info : streams) {
                 auto it = std::find_if(tracks.begin(), tracks.end(), [&](const Track& t) { return same_track(t.info, info); });
                 if (it == tracks.end()) {
                     tracks.push_back({info, identify(info), 0, 0});
                     it = std::prev(tracks.end());
                 }
-                if (info.asset_type.empty() && info.type == 6 && it->format.kind == '?')
-                    probe_private.emplace(info.pid, size_t(it - tracks.begin()));
+                if (it->info.language.empty()) it->info.language = info.language;
+                if (info.asset_type.empty() && ((info.type == 6 && it->format.kind == '?') ||
+                    ((info.type == 2 || info.type == 15) && it->properties.empty())))
+                    probing.emplace(info.pid, size_t(it - tracks.begin()));
             }
         },
-        [&](uint16_t pid) { return probe_private.contains(pid); },
+        [&](uint16_t pid) { return probing.contains(pid); },
         [&](uint16_t pid, Bytes bytes) {
-            auto& f = tracks[probe_private.at(pid)].format;
-            if (f.kind != '?') return;
-            if (is_b24(bytes)) f = {'s', "ARIB B24", ".b24"};
-            else if (find_ttml(bytes, true)) f = {'s', "TTML PES payload", ".bin"};
+            auto& track = tracks[probing.at(pid)];
+            if (track.format.kind != '?') {
+                track.properties = stream_properties(track.info, bytes);
+                if (!track.properties.empty()) probing.erase(pid);
+            } else if (is_b24(bytes)) track.format = {'s', "ARIB B24", ".b24"};
+            else if (find_ttml(bytes, true)) track.format = {'s', "TTML PES payload", ".bin"};
+            if (track.format.kind == 's') probing.erase(pid);
         }};
     // The subtitle asset sometimes first appears several MPT versions into a real recording.
     // Discover across the recording so listing and extraction resolve exactly the same selectors.
@@ -107,7 +114,7 @@ Catalog scan_catalog(const fs::path& input, const TransportOptions& options, con
         t.by_type = ++counts[t.format.kind];
     }
     const char* name = reader.packet_size() < 0 ? "MMTS" : reader.packet_size() == 192 ? "M2TS" : "TS";
-    return {std::move(tracks), name, reader.service().value(), reader.initial_ts_av()};
+    return {std::move(tracks), name, reader.service().value(), reader.initial_ts_av(), reader.services()};
 }
 
 void list_tracks(const std::vector<Track>& tracks) {
@@ -120,6 +127,8 @@ void list_tracks(const std::vector<Track>& tracks) {
         else std::cout << " asset " << t.info.asset_type;
         std::cout << std::dec;
         for (auto ext : suffixes(t.format)) std::cout << ' ' << ext;
+        if (!t.info.language.empty()) std::cout << " " << t.info.language;
+        if (!t.properties.empty()) std::cout << " (" << t.properties << ")";
         std::cout << '\n';
     }
 }
@@ -242,6 +251,11 @@ int run(const std::vector<std::string>& args) {
     const Catalog catalog = scan_catalog(input, options, extracting ? Warning([](const std::string&) {}) : warn);
     std::cout << catalog.format << " service " << catalog.service << '\n';
     if (!extracting) {
+        if (catalog.services.size() > 1) {
+            std::cout << "Available services:";
+            for (auto service : catalog.services) std::cout << ' ' << service;
+            std::cout << '\n';
+        }
         list_tracks(catalog.tracks);
         if (warnings) std::cerr << warnings << " reader warning(s)\n";
         return damaged ? 2 : 0;

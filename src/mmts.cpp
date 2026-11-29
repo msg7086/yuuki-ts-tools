@@ -399,6 +399,7 @@ void Parser::mpt(uint32_t flow_id, Bytes b) {
     Reader r{b}; r.u8(); const auto package = r.sized8();
     if (package.size() < 2) throw Invalid("Invalid MMT package ID");
     const auto service = be16(package, package.size() - 2);
+    result_.services.insert(service);
     if (options_.service && service != *options_.service) return;
     if (selected_flow_ && (flow_id != *selected_flow_ || service != result_.service)) return;
     r.sized16(); const auto count = r.u8();
@@ -464,7 +465,7 @@ void Parser::mpt(uint32_t flow_id, Bytes b) {
         auto& flow = flows_[flow_id];
         for (const auto& [pid, old] : assets_) {
             const auto it = assets.find(pid);
-            if (it == assets.end() || it->second.info != old.info) {
+            if (it == assets.end() || !it->second.info.same_component(old.info)) {
                 if (media_->reset) media_->reset(pid);
                 flow.captions.erase(pid);
                 flow.last_sequence.erase(pid);

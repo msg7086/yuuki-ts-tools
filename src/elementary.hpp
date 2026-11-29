@@ -11,6 +11,11 @@ struct Format {
     Framing framing = Framing::pes;
 };
 Format identify(const StreamInfo& info);
+struct AdtsHeader {
+    unsigned length, rate, channels, samples, profile;
+};
+std::optional<AdtsHeader> adts_header(Bytes data);
+std::string stream_properties(const StreamInfo& info, Bytes data);
 std::vector<std::string_view> suffixes(Format format);
 std::string conversion_error(Format format, std::string_view suffix);
 

@@ -26,6 +26,8 @@ tst recording.ts --demux
 
 默认选择首个节目，可用 `--service` 指定。绝对编号、`v:`、`a:`、`s:` 均从 1 开始，`v:` 等价于 `v1:`。列表给出每轨可用的输出后缀。手动拆流按输出文件后缀选择格式，后缀大小写不敏感。例如对 HEVC 轨请求 `.mp4` 时，会得到 `Unsupported conversion: HEVC -> .mp4. Supported extensions: .hevc .h265`。
 
+多节目输入会列出发现的节目号。TS 轨道可显示 ISO 639 语言、MPEG-2 序列头中的画面尺寸和基础帧率，或 ADTS 头中的采样率与声道数。
+
 | 输入轨道 | 可用输出后缀 |
 | --- | --- |
 | TS/M2TS MPEG-1 / MPEG-2 视频 | 分别为 `.m1v` / `.m2v` |

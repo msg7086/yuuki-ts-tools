@@ -118,6 +118,7 @@ void Demuxer::read(const std::filesystem::path& path) {
                 packet_size_ = -1;
                 auto result = read_mmts(input, initial, options_, warning_, on_caption_, media_);
                 streams_ = std::move(result.streams); service_ = result.service;
+                services_ = std::move(result.services);
                 origin_ = result.origin; end_time_ = result.end;
                 bytes_read_ = result.bytes; packets_read_ = result.packets;
                 return;
@@ -207,6 +208,7 @@ void Demuxer::packet(Bytes b, uint64_t offset, std::optional<uint32_t> arrival) 
     }
     const uint16_t pid = be16(b, 1) & 0x1fff;
     const Kind kind = kinds_[pid];
+    if (kind == Kind::elementary && media_ && !media_->selected(pid)) return;
     if (kind == Kind::skip && (!pcr_pid_ || pid != *pcr_pid_)) return;
     auto& a = assembly_[pid];
     if (b[1] & 0x80) {
@@ -346,6 +348,8 @@ void Demuxer::section(uint16_t pid, Bytes b) {
         if (options_.check) { check_pat(b); return; }
         if (initial_tsid_ && *initial_tsid_ != be16(b, 3)) allow_preroll_ = false;
         initial_tsid_ = be16(b, 3);
+        for (size_t i = 8; i + 4 <= b.size() - 4; i += 4)
+            if (const auto id = be16(b, i)) services_.insert(id);
         bool matched = false;
         for (size_t i = 8; i + 4 <= b.size() - 4; i += 4) {
             const uint16_t service = be16(b, i), pmt = be16(b, i + 2) & 0x1fff;
@@ -380,6 +384,10 @@ void Demuxer::section(uint16_t pid, Bytes b) {
                 const size_t next = d + 2 + b[d + 1];
                 if (next > end) { warning_("Truncated PMT descriptor"); return; }
                 if (b[d] == 0x52 && b[d + 1] >= 1) info.component_tag = b[d + 2];
+                if (b[d] == 0x0a && b[d + 1] >= 4 &&
+                    std::all_of(b.begin() + d + 2, b.begin() + d + 5,
+                                [](uint8_t c) { return c >= 'a' && c <= 'z'; }))
+                    info.language.assign(reinterpret_cast<const char*>(b.data() + d + 2), 3);
                 if (b[d] == 0xfd && b[d + 1] >= 2) info.data_component = be16(b, d + 2);
                 d = next;
             }
@@ -406,7 +414,7 @@ void Demuxer::section(uint16_t pid, Bytes b) {
         for (const auto& old : streams_) next_kinds[old.pid] = Kind::skip;
         if (media_) {
             for (const auto& old : streams_) {
-                if (std::find(streams.begin(), streams.end(), old) != streams.end()) continue;
+                if (std::any_of(streams.begin(), streams.end(), [&](const auto& s) { return old.same_component(s); })) continue;
                 reset_media(old.pid);
                 auto a = assembly_.find(old.pid);
                 if (a != assembly_.end()) { a->second.clear(); a->second.cc = -1; }
@@ -504,7 +512,7 @@ void Demuxer::emit_pes(uint16_t pid, Assembly& a) {
         }
     }
     if (kinds_[pid] == Kind::elementary) {
-        if (header < b.size()) media_->unit(pid, b.subspan(header));
+        if (header < b.size() && media_->selected(pid)) media_->unit(pid, b.subspan(header));
     } else if (kinds_[pid] == Kind::av) {
         if (a.time.pts) {
             if (!origin_) origin_ = a.time.pts;

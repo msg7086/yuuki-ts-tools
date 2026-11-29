@@ -7,6 +7,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -40,7 +41,11 @@ struct StreamInfo {
     int component_tag = -1;
     int data_component = -1;
     std::string asset_type = {}; // MMTS four-character asset type; empty for TS.
-    bool operator==(const StreamInfo&) const = default;
+    std::string language = {};
+    bool same_component(const StreamInfo& other) const {
+        return pid == other.pid && type == other.type && component_tag == other.component_tag &&
+               data_component == other.data_component && asset_type == other.asset_type;
+    }
 };
 
 class StreamCheck;
@@ -74,6 +79,7 @@ public:
     [[nodiscard]] int packet_size() const { return packet_size_; }
     [[nodiscard]] unsigned segment() const { return segment_; }
     [[nodiscard]] const std::vector<StreamInfo>& initial_ts_av() const { return initial_ts_av_; }
+    [[nodiscard]] const std::set<uint16_t>& services() const { return services_; }
 
 private:
     friend class StreamCheck;
@@ -103,6 +109,7 @@ private:
     int packet_size_ = 0;
     int pmt_version_ = -1;
     std::vector<StreamInfo> initial_ts_av_;
+    std::set<uint16_t> services_;
     bool allow_preroll_ = true;
     std::optional<uint16_t> initial_tsid_;
     uint64_t packet_offset_ = 0;
