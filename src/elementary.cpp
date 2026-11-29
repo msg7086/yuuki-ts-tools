@@ -177,6 +177,7 @@ void ElementaryWriter::write_latm(Bytes sample) {
 }
 
 void ElementaryWriter::write(Bytes unit) {
+    if (adts_) { write_adts(unit); return; }
     switch (format_.framing) {
     case Framing::nal_lengths: write_nals(unit); break;
     case Framing::latm_element: write_latm(unit); break;
@@ -186,6 +187,47 @@ void ElementaryWriter::write(Bytes unit) {
         break;
     default: put(unit); break;
     }
+}
+
+void ElementaryWriter::adjust_adts(AdtsHeader header, size_t leading_bytes, int64_t frames) {
+    adts_ = header;
+    leading_bytes_ = leading_bytes;
+    edit_frames_ = frames;
+}
+
+void ElementaryWriter::write_adts(Bytes data) {
+    const size_t skip = std::min(leading_bytes_, data.size());
+    leading_bytes_ -= skip;
+    pending_adts_.insert(pending_adts_.end(), data.begin() + skip, data.end());
+    Bytes input = pending_adts_;
+    while (input.size() >= 7) {
+        auto h = adts_header(input);
+        if (!h) {
+            if (!recover_adts_) throw std::runtime_error("Lost ADTS frame sync");
+            input = input.subspan(1);
+            continue;
+        }
+        if (input.size() < h->length) break;
+        if (recover_adts_) {
+            if (input.size() < h->length + 7) break;
+            const auto next = adts_header(input.subspan(h->length));
+            if (!next || h->rate != next->rate || h->profile != next->profile || h->channels != next->channels) {
+                input = input.subspan(1);
+                continue;
+            }
+        }
+        if ((first_adts_ || edit_frames_) && (h->rate != adts_->rate || h->samples != adts_->samples ||
+            h->channels != adts_->channels || h->profile != adts_->profile))
+            throw std::runtime_error("AAC configuration changed during delay compensation");
+        recover_adts_ = false;
+        first_adts_ = false;
+        auto frame = input.first(h->length);
+        while (edit_frames_ > 0) { put(frame); --edit_frames_; }
+        if (edit_frames_ < 0) ++edit_frames_;
+        else put(frame);
+        input = input.subspan(h->length);
+    }
+    pending_adts_.erase(pending_adts_.begin(), pending_adts_.end() - input.size());
 }
 
 void ElementaryWriter::convert_loas(Bytes pes) {
@@ -207,10 +249,17 @@ void ElementaryWriter::convert_loas(Bytes pes) {
 }
 
 void ElementaryWriter::finish() {
+    if (adts_ && (edit_frames_ || !bytes_)) throw std::runtime_error("Audio ends before delay compensation is complete");
+    if (!pending_adts_.empty()) warning_("Incomplete trailing ADTS frame discarded");
     if (!pending_loas_.empty()) warning_("Incomplete trailing LOAS frame discarded");
 }
 
 void ElementaryWriter::reset() {
+    if (adts_) {
+        if (edit_frames_ || first_adts_) throw std::runtime_error("Discontinuity during AAC start adjustment");
+        pending_adts_.clear();
+        recover_adts_ = true;
+    }
     pending_loas_.clear();
     loas_synced_ = false;
     config_.reset();

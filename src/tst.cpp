@@ -4,6 +4,7 @@
 #include "delay.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -21,11 +22,12 @@ Usage: tst [--service NUMBER] INPUT [--list | --demux | SELECTOR OUTPUT ...]
 
 Selectors: 1:, 2:, ... in listing order, or v:, a:, s: and v2:, a2:, s2:, ...
 The output extension selects the elementary stream format. List tracks to see
-available extensions. Audio is extracted with its original timing (MVP).
+available extensions. MPEG-2/HEVC + ADTS AAC uses delay compensation.
 --demux extracts the first video and all supported audio and subtitle tracks.
 --check scans all TS/M2TS PIDs or MMTS packet IDs, alone or with extraction.
 --analyze-delay reports AAC timing without extracting files.
---video N, --audio N select absolute track numbers for timing analysis.
+--video N selects the reference video. --audio N selects an audio track for analysis.
+--keep-delay keeps complete AAC frames and marks each output with its delay.
 -h, --help    Show help
 )";
 
@@ -136,58 +138,78 @@ void list_tracks(const std::vector<Track>& tracks) {
     }
 }
 
-const Track& reference_video(const Catalog& catalog, std::optional<unsigned> number) {
+const Track* reference_video(const Catalog& catalog, std::optional<unsigned> number) {
     const Track* found = nullptr;
     for (const auto& t : catalog.tracks) {
         if (t.format.kind != 'v' || (number && t.absolute != *number)) continue;
-        if (found) throw std::runtime_error("Choose a reference video with --video N");
+        if (found) return nullptr;
         found = &t;
     }
-    if (!found) throw std::runtime_error("No matching reference video track");
-    return *found;
+    if (!found && number) throw std::runtime_error("No matching reference video track");
+    return found;
 }
 
-bool report_delays(const fs::path& input, const TransportOptions& options, const Catalog& catalog,
-                   std::optional<unsigned> video, std::optional<unsigned> audio) {
-    const auto& v = reference_video(catalog, video);
+using Delays = std::map<unsigned, AudioDelay>;
+
+Delays measure(const fs::path& input, const TransportOptions& options, const Catalog& catalog,
+               std::optional<unsigned> video, const std::set<unsigned>& wanted) {
+    const Track* reference = reference_video(catalog, video);
+    Delays results;
+    if (!reference) {
+        for (auto index : wanted) results[index].reason = "No unique reference video in this service; specify --video if available";
+        return results;
+    }
+    const auto& v = *reference;
     std::vector<StreamInfo> supported;
-    bool complete = true, matched = false;
+    std::map<uint16_t, unsigned> indexes;
     for (const auto& t : catalog.tracks) {
-        if (t.format.kind != 'a' || (audio && t.absolute != *audio)) continue;
-        matched = true;
+        if (!wanted.contains(t.absolute)) continue;
         if (std::count_if(catalog.tracks.begin(), catalog.tracks.end(),
-            [&](const Track& item) { return item.info.pid == t.info.pid || item.info.pid == v.info.pid; }) != 2) {
-            std::cerr << "Track " << t.absolute << ": PID reused within recording; ambiguous start\n";
-            complete = false;
-            continue;
-        }
-        if (catalog.format != "MMTS" && (v.info.type == 2 || v.info.type == 0x24) && t.info.type == 15)
-            supported.push_back(t.info);
+            [&](const Track& item) { return item.info.pid == t.info.pid || item.info.pid == v.info.pid; }) != 2)
+            results[t.absolute].reason = "PID reused within recording; ambiguous start";
+        else if (catalog.format == "MMTS" || (v.info.type != 2 && v.info.type != 0x24) || t.info.type != 15)
+            results[t.absolute].reason = "Unsupported delay analysis for this codec pair";
         else {
-            std::cerr << "Track " << t.absolute << ": unsupported delay analysis for this codec pair\n";
-            complete = false;
+            supported.push_back(t.info);
+            indexes.emplace(t.info.pid, t.absolute);
         }
     }
-    if (!matched) throw std::runtime_error("No matching audio track for analysis");
-    if (supported.empty()) return false;
-    const auto results = analyze_delays(input, options, v.info, supported);
-    for (const auto& t : catalog.tracks) {
-        const auto it = results.find(t.info.pid);
-        if (it == results.end() || t.format.kind != 'a' || (audio && *audio != t.absolute)) continue;
-        const auto& r = it->second;
-        if (r.value) std::cout << "Track " << t.absolute << " delay " << delay_ms(*r.value) << " ms"
+    if (!supported.empty()) {
+        for (auto& [pid, result] : analyze_delays(input, options, v.info, supported))
+            results.emplace(indexes.at(pid), std::move(result));
+    }
+    return results;
+}
+
+bool print_delays(const Delays& results) {
+    bool complete = true;
+    for (const auto& [index, r] : results) {
+        if (r.value) std::cout << "Track " << index << " delay " << delay_ms(*r.value) << " ms"
             << " (audio PTS " << r.audio_pts << " us at byte " << r.audio_offset
             << ", video PTS " << r.video_pts << " us at byte " << r.video_offset << ")\n";
-        else { std::cerr << "Track " << t.absolute << ": " << r.reason << '\n'; complete = false; }
+        else { std::cerr << "Track " << index << ": " << r.reason << '\n'; complete = false; }
     }
     return complete;
 }
 
+fs::path delay_filename(const fs::path& path, int64_t ms) {
+    auto stem = utf8(path.stem());
+    const auto space = stem.rfind(' ');
+    if (space != stem.npos) {
+        const std::string_view tag = std::string_view(stem).substr(space + 1);
+        if (tag == "0ms" || (tag.size() >= 4 && (tag.front() == '+' || tag.front() == '-') &&
+            tag.ends_with("ms") && tag.substr(1, tag.size() - 3).find_first_not_of("0123456789") == tag.npos))
+            stem.resize(space);
+    }
+    return path.parent_path() / path_from_utf8(stem + (ms > 0 ? " +" : " ") + std::to_string(ms) + "ms" + utf8(path.extension()));
+}
+
+struct Planned { const Track* track; fs::path path; std::string ext; };
 using Outputs = std::vector<std::unique_ptr<Output>>;
 
-Outputs plan_outputs(const fs::path& input, const std::vector<Track>& tracks,
-                     std::vector<Request> requests, bool automatic, const Warning& warn) {
-    Outputs outputs;
+std::vector<Planned> plan_outputs(const fs::path& input, const std::vector<Track>& tracks,
+                     std::vector<Request> requests, bool automatic) {
+    std::vector<Planned> outputs;
     if (automatic) {
         for (const auto& t : tracks) {
             if (t.format.suffix.empty()) {
@@ -201,7 +223,6 @@ Outputs plan_outputs(const fs::path& input, const std::vector<Track>& tracks,
         }
         if (requests.empty()) throw std::runtime_error("No supported tracks to extract");
     }
-    bool has_audio = false;
     for (const auto& r : requests) {
         const auto it = std::find_if(tracks.begin(), tracks.end(), [&](const Track& t) {
             return r.kind ? t.format.kind == r.kind && t.by_type == r.index : t.absolute == r.index;
@@ -212,13 +233,8 @@ Outputs plan_outputs(const fs::path& input, const std::vector<Track>& tracks,
         if (auto error = conversion_error(it->format, ext); !error.empty()) throw std::runtime_error(error);
         if (same_path(input, r.path) || fs::is_directory(r.path))
             throw std::runtime_error("Invalid output destination: " + utf8(r.path));
-        for (const auto& o : outputs)
-            if (same_path(o->path, r.path)) throw std::runtime_error("Duplicate output: " + utf8(r.path));
-        auto out = std::make_unique<Output>(r.path, *it, ext, warn);
-        outputs.push_back(std::move(out));
-        has_audio |= it->format.kind == 'a';
+        outputs.push_back({&*it, r.path, std::move(ext)});
     }
-    if (has_audio) std::cerr << "Audio timing: original frames, delay compensation is not implemented.\n";
     return outputs;
 }
 
@@ -250,7 +266,7 @@ void extract_media(const fs::path& input, const TransportOptions& options, Outpu
 int run(const std::vector<std::string>& args) {
     TransportOptions options;
     bool flags = true, automatic = false, list = false, check = false;
-    bool analyze = false;
+    bool analyze = false, keep = false;
     std::optional<unsigned> video, audio;
     std::vector<std::string> positional;
     for (size_t i = 1; i < args.size(); ++i) {
@@ -261,6 +277,7 @@ int run(const std::vector<std::string>& args) {
         else if (arg == "--list") list = true;
         else if (arg == "--check") check = true;
         else if (arg == "--analyze-delay") analyze = true;
+        else if (arg == "--keep-delay") keep = true;
         else if (arg == "--video" || arg.starts_with("--video=") || arg == "--audio" || arg.starts_with("--audio=")) {
             auto& selected = arg.starts_with("--video") ? video : audio;
             const auto eq = arg.find('=');
@@ -299,7 +316,8 @@ int run(const std::vector<std::string>& args) {
     };
     const bool extracting = automatic || !requests.empty();
     if (analyze && (extracting || list)) throw std::runtime_error("--analyze-delay is a standalone analysis");
-    if (!analyze && (audio || video)) throw std::runtime_error("--audio and --video require --analyze-delay");
+    if (!analyze && audio) throw std::runtime_error("--audio requires --analyze-delay");
+    if (!extracting && (keep || (!analyze && video))) throw std::runtime_error("Expected audio output");
     bool damaged = false;
     if (check) {
         StreamCheck report(std::cerr);
@@ -313,7 +331,13 @@ int run(const std::vector<std::string>& args) {
     const Catalog catalog = scan_catalog(input, options, extracting ? Warning([](const std::string&) {}) : warn);
     std::cout << catalog.format << " service " << catalog.service << '\n';
     options.initial_ts_av = catalog.initial_ts_av;
-    if (analyze) return report_delays(input, options, catalog, video, audio) ? (damaged ? 2 : 0) : 3;
+    if (analyze) {
+        std::set<unsigned> wanted;
+        for (const auto& t : catalog.tracks)
+            if (t.format.kind == 'a' && (!audio || *audio == t.absolute)) wanted.insert(t.absolute);
+        if (wanted.empty()) throw std::runtime_error("No matching audio track for analysis");
+        return print_delays(measure(input, options, catalog, video, wanted)) ? (damaged ? 2 : 0) : 3;
+    }
     if (!extracting) {
         if (catalog.services.size() > 1) {
             std::cout << "Available services:";
@@ -324,7 +348,45 @@ int run(const std::vector<std::string>& args) {
         if (warnings) std::cerr << warnings << " reader warning(s)\n";
         return damaged ? 2 : 0;
     }
-    auto outputs = plan_outputs(input, catalog.tracks, std::move(requests), automatic, warn);
+    auto plans = plan_outputs(input, catalog.tracks, std::move(requests), automatic);
+    std::set<unsigned> wanted;
+    bool has_audio = false;
+    const bool supported_video = std::any_of(catalog.tracks.begin(), catalog.tracks.end(), [&](const Track& t) {
+        return (!video || *video == t.absolute) && (t.info.type == 2 || t.info.type == 0x24);
+    });
+    for (auto& p : plans) {
+        const auto& t = *p.track;
+        if (t.format.kind != 'a') continue;
+        has_audio = true;
+        if (keep || video || (catalog.format != "MMTS" && supported_video && t.info.type == 15))
+            wanted.insert(t.absolute);
+        else std::cerr << "Track " << t.absolute << ": native audio, delay compensation unavailable for this pair\n";
+    }
+    if ((keep || video) && !has_audio) throw std::runtime_error("Expected an audio output");
+    Delays delays;
+    if (!wanted.empty()) {
+        delays = measure(input, options, catalog, video, wanted);
+        if (!print_delays(delays)) return 3;
+    }
+    Outputs outputs;
+    for (auto& p : plans) {
+        const auto it = delays.find(p.track->absolute);
+        if (keep && it != delays.end()) p.path = delay_filename(p.path, delay_ms(*it->second.value));
+        if (same_path(input, p.path) || fs::is_directory(p.path))
+            throw std::runtime_error("Invalid final output: " + utf8(p.path));
+        for (const auto& o : outputs)
+            if (same_path(o->path, p.path)) throw std::runtime_error("Duplicate output: " + utf8(p.path));
+        auto o = std::make_unique<Output>(p.path, *p.track, p.ext, warn);
+        if (it != delays.end()) {
+            const auto& d = it->second;
+            const double frame_us = 1000000.0 * d.header.samples / d.header.rate;
+            const int64_t frames = keep ? 0 : std::llround(*d.value / frame_us);
+            o->writer.adjust_adts(d.header, d.leading_bytes, frames);
+            if (!keep) std::cout << "Track " << p.track->absolute << ": " << frames
+                << " AAC frames planned, residual " << delay_ms(*d.value - std::llround(frames * frame_us)) << " ms\n";
+        }
+        outputs.push_back(std::move(o));
+    }
     extract_media(input, options, outputs, warn);
     for (const auto& o : outputs) o->writer.finish();
     for (const auto& o : outputs)

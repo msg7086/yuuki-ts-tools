@@ -42,7 +42,14 @@ struct VideoStart {
             } else {
                 const unsigned nal = (code >> 1) & 63;
                 if (nal == 32) vps = true;
-                if (nal == 33) sps = true;
+                if (nal == 33) {
+                    // sps_max_sub_layers_minus1 is in the first SPS payload byte.
+                    if (b[i+5] & 0x0e) {
+                        reason = "Video reference unverified for HEVC with multiple temporal sublayers";
+                        return;
+                    }
+                    sps = true;
+                }
                 if (nal == 34) pps = true;
                 configuration = vps && sps && pps;
                 if (nal >= 32 || !(b[i+5] & 0x80)) continue; // first slice in picture

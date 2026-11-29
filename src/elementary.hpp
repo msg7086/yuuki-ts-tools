@@ -25,6 +25,7 @@ public:
     void write(Bytes unit);
     void finish();
     void reset();
+    void adjust_adts(AdtsHeader header, size_t leading_bytes, int64_t frames);
     uint64_t bytes_written() const { return bytes_; }
 private:
     struct AudioConfig { unsigned object_type, frequency, channels; };
@@ -36,6 +37,12 @@ private:
     bool missing_config_reported_ = false;
     uint64_t bytes_ = 0;
     std::vector<uint8_t> pending_loas_;
+    std::optional<AdtsHeader> adts_;
+    size_t leading_bytes_ = 0;
+    int64_t edit_frames_ = 0;
+    bool first_adts_ = true, recover_adts_ = false;
+    std::vector<uint8_t> pending_adts_;
+    void write_adts(Bytes data);
     bool loas_synced_ = false;
     void put(Bytes data);
     void write_nals(Bytes sample);
