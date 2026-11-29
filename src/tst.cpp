@@ -1,6 +1,7 @@
 #include "cli_io.hpp"
 #include "check.hpp"
 #include "elementary.hpp"
+#include "delay.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -23,6 +24,8 @@ The output extension selects the elementary stream format. List tracks to see
 available extensions. Audio is extracted with its original timing (MVP).
 --demux extracts the first video and all supported audio and subtitle tracks.
 --check scans all TS/M2TS PIDs or MMTS packet IDs, alone or with extraction.
+--analyze-delay reports AAC timing without extracting files.
+--video N, --audio N select absolute track numbers for timing analysis.
 -h, --help    Show help
 )";
 
@@ -133,6 +136,53 @@ void list_tracks(const std::vector<Track>& tracks) {
     }
 }
 
+const Track& reference_video(const Catalog& catalog, std::optional<unsigned> number) {
+    const Track* found = nullptr;
+    for (const auto& t : catalog.tracks) {
+        if (t.format.kind != 'v' || (number && t.absolute != *number)) continue;
+        if (found) throw std::runtime_error("Choose a reference video with --video N");
+        found = &t;
+    }
+    if (!found) throw std::runtime_error("No matching reference video track");
+    return *found;
+}
+
+bool report_delays(const fs::path& input, const TransportOptions& options, const Catalog& catalog,
+                   std::optional<unsigned> video, std::optional<unsigned> audio) {
+    const auto& v = reference_video(catalog, video);
+    std::vector<StreamInfo> supported;
+    bool complete = true, matched = false;
+    for (const auto& t : catalog.tracks) {
+        if (t.format.kind != 'a' || (audio && t.absolute != *audio)) continue;
+        matched = true;
+        if (std::count_if(catalog.tracks.begin(), catalog.tracks.end(),
+            [&](const Track& item) { return item.info.pid == t.info.pid || item.info.pid == v.info.pid; }) != 2) {
+            std::cerr << "Track " << t.absolute << ": PID reused within recording; ambiguous start\n";
+            complete = false;
+            continue;
+        }
+        if (catalog.format != "MMTS" && (v.info.type == 2 || v.info.type == 0x24) && t.info.type == 15)
+            supported.push_back(t.info);
+        else {
+            std::cerr << "Track " << t.absolute << ": unsupported delay analysis for this codec pair\n";
+            complete = false;
+        }
+    }
+    if (!matched) throw std::runtime_error("No matching audio track for analysis");
+    if (supported.empty()) return false;
+    const auto results = analyze_delays(input, options, v.info, supported);
+    for (const auto& t : catalog.tracks) {
+        const auto it = results.find(t.info.pid);
+        if (it == results.end() || t.format.kind != 'a' || (audio && *audio != t.absolute)) continue;
+        const auto& r = it->second;
+        if (r.value) std::cout << "Track " << t.absolute << " delay " << delay_ms(*r.value) << " ms"
+            << " (audio PTS " << r.audio_pts << " us at byte " << r.audio_offset
+            << ", video PTS " << r.video_pts << " us at byte " << r.video_offset << ")\n";
+        else { std::cerr << "Track " << t.absolute << ": " << r.reason << '\n'; complete = false; }
+    }
+    return complete;
+}
+
 using Outputs = std::vector<std::unique_ptr<Output>>;
 
 Outputs plan_outputs(const fs::path& input, const std::vector<Track>& tracks,
@@ -200,6 +250,8 @@ void extract_media(const fs::path& input, const TransportOptions& options, Outpu
 int run(const std::vector<std::string>& args) {
     TransportOptions options;
     bool flags = true, automatic = false, list = false, check = false;
+    bool analyze = false;
+    std::optional<unsigned> video, audio;
     std::vector<std::string> positional;
     for (size_t i = 1; i < args.size(); ++i) {
         const auto& arg = args[i];
@@ -208,6 +260,14 @@ int run(const std::vector<std::string>& args) {
         else if (arg == "-h" || arg == "--help") { std::cout << help; return 0; }
         else if (arg == "--list") list = true;
         else if (arg == "--check") check = true;
+        else if (arg == "--analyze-delay") analyze = true;
+        else if (arg == "--video" || arg.starts_with("--video=") || arg == "--audio" || arg.starts_with("--audio=")) {
+            auto& selected = arg.starts_with("--video") ? video : audio;
+            const auto eq = arg.find('=');
+            if (eq == arg.npos && ++i == args.size()) throw std::runtime_error("Missing track number for " + arg);
+            selected = number(eq == arg.npos ? args[i] : arg.substr(eq + 1), std::numeric_limits<unsigned>::max());
+            if (!*selected) throw std::runtime_error("Track numbering starts at 1");
+        }
         else if (arg == "--demux") automatic = true;
         else if (arg == "--service" || arg.starts_with("--service=")) {
             if (arg == "--service" && ++i == args.size()) throw std::runtime_error("Missing --service value");
@@ -238,6 +298,8 @@ int run(const std::vector<std::string>& args) {
         else if (warnings == 17) std::cerr << "warning: further messages suppressed\n";
     };
     const bool extracting = automatic || !requests.empty();
+    if (analyze && (extracting || list)) throw std::runtime_error("--analyze-delay is a standalone analysis");
+    if (!analyze && (audio || video)) throw std::runtime_error("--audio and --video require --analyze-delay");
     bool damaged = false;
     if (check) {
         StreamCheck report(std::cerr);
@@ -246,10 +308,12 @@ int run(const std::vector<std::string>& args) {
         Demuxer reader(checking, warn, {});
         reader.read(input);
         damaged = report.summary(std::cout);
-        if (!extracting && !list) return damaged ? 2 : 0;
+        if (!extracting && !list && !analyze) return damaged ? 2 : 0;
     }
     const Catalog catalog = scan_catalog(input, options, extracting ? Warning([](const std::string&) {}) : warn);
     std::cout << catalog.format << " service " << catalog.service << '\n';
+    options.initial_ts_av = catalog.initial_ts_av;
+    if (analyze) return report_delays(input, options, catalog, video, audio) ? (damaged ? 2 : 0) : 3;
     if (!extracting) {
         if (catalog.services.size() > 1) {
             std::cout << "Available services:";
@@ -261,7 +325,6 @@ int run(const std::vector<std::string>& args) {
         return damaged ? 2 : 0;
     }
     auto outputs = plan_outputs(input, catalog.tracks, std::move(requests), automatic, warn);
-    options.initial_ts_av = catalog.initial_ts_av;
     extract_media(input, options, outputs, warn);
     for (const auto& o : outputs) o->writer.finish();
     for (const auto& o : outputs)

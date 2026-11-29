@@ -96,7 +96,7 @@ Demuxer::Demuxer(TransportOptions options, Warning warning,
     if (options_.pid && *options_.pid < kinds_.size()) kinds_[*options_.pid] = Kind::caption;
 }
 
-void Demuxer::read(const std::filesystem::path& path) {
+void Demuxer::read(const std::filesystem::path& path, uint64_t probe_limit) {
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::runtime_error("Cannot open input file");
     constexpr size_t block_size = 1024 * 1024;
@@ -146,6 +146,7 @@ void Demuxer::read(const std::filesystem::path& path) {
         const size_t stride = static_cast<size_t>(packet_size_);
         const size_t prefix = stride == 192 ? 4 : 0;
         while (pos + stride <= size) {
+            if (base + pos >= probe_limit) return;
             if (buffer[pos + prefix] != 0x47 || lost_sync) {
                 if (!lost_sync) {
                     allow_preroll_ = false;
@@ -512,7 +513,10 @@ void Demuxer::emit_pes(uint16_t pid, Assembly& a) {
         }
     }
     if (kinds_[pid] == Kind::elementary) {
-        if (header < b.size() && media_->selected(pid)) media_->unit(pid, b.subspan(header));
+        if (header < b.size() && media_->selected(pid)) {
+            if (media_->timed_unit) media_->timed_unit(pid, b.subspan(header), a.time);
+            else media_->unit(pid, b.subspan(header));
+        }
     } else if (kinds_[pid] == Kind::av) {
         if (a.time.pts) {
             if (!origin_) origin_ = a.time.pts;

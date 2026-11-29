@@ -63,13 +63,14 @@ struct ElementaryConsumer {
     std::function<bool(uint16_t)> selected;
     std::function<void(uint16_t, Bytes)> unit;
     std::function<void(uint16_t)> reset = {};
+    std::function<void(uint16_t, Bytes, const PacketTime&)> timed_unit = {};
 };
 
 class Demuxer {
 public:
     Demuxer(TransportOptions options, Warning warning,
             std::function<void(const CaptionPacket&)> on_caption, ElementaryConsumer* media = nullptr);
-    void read(const std::filesystem::path& path);
+    void read(const std::filesystem::path& path, uint64_t probe_limit = UINT64_MAX);
     [[nodiscard]] const std::vector<StreamInfo>& streams() const { return streams_; }
     [[nodiscard]] std::optional<uint16_t> service() const { return service_; }
     [[nodiscard]] std::optional<Time> end_time() const { return end_time_; }

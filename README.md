@@ -47,6 +47,8 @@ tst recording.ts --demux
 
 ## 广播录制检查
 
+`tst recording.ts --analyze-delay` 分析所选节目中的 ADTS AAC-LC 音轨。`--video 1 --audio 2` 用绝对轨号指定参考对。程序在开头 16 MiB 寻找完整音频帧，以首个有配置的 MPEG-2 I 图像或 HEVC 随机访问图像及其前导显示图像中最早的 PTS 为视频起点。结果显示两处 PES 的时间与文件偏移。缺少依据或格式尚未支持时返回 3。
+
 `tst recording.ts --check` 扫描全部 PID，可与列轨或拆流一起使用。报告给出异常类别、物理字节偏移、PID 和总次数。TS/M2TS 包失步、TEI、适配字段长度或连续计数错误返回 2；合法重复、显式中断和文件切边单独计数。控制台每类最多显示前 12 个位置。
 
 检查还验证各节目 PAT/PMT 的 CRC、长度，以及已识别媒体 PES 的头部和声明长度。文件末尾未结束的单元作为切边记录。
