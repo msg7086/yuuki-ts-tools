@@ -47,6 +47,8 @@ tst recording.ts --demux
 
 检查还验证各节目 PAT/PMT 的 CRC、长度，以及已识别媒体 PES 的头部和声明长度。文件末尾未结束的单元作为切边记录。
 
+对广播 MMTS，`--check` 按流、packet ID 检查 MMTP 序号，并检查定时 MFU 的分片标识和偏移。缺包、乱序与重复分别计数，也覆盖未选择的音视频资产。
+
 ## 字幕导出
 
 ```sh

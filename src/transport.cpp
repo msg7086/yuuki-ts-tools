@@ -109,7 +109,6 @@ void Demuxer::read(const std::filesystem::path& path) {
         if (!packet_size_) {
             const Bytes initial(buffer.data(), size);
             if (options_.packet_size == -1 || (options_.packet_size == 0 && probe_mmts(initial))) {
-                if (options_.check) throw std::runtime_error("MMTS integrity checks are not supported yet");
                 packet_size_ = -1;
                 auto result = read_mmts(input, initial, options_, warning_, on_caption_, media_);
                 streams_ = std::move(result.streams); service_ = result.service;

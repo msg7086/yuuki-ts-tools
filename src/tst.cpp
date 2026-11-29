@@ -22,7 +22,7 @@ Selectors: 1:, 2:, ... in listing order, or v:, a:, s: and v2:, a2:, s2:, ...
 The output extension selects the elementary stream format. List tracks to see
 available extensions. Audio is extracted with its original timing (MVP).
 --demux extracts the first video and all supported audio and subtitle tracks.
---check scans all TS/M2TS PIDs for transport damage, alone or with extraction.
+--check scans all TS/M2TS PIDs or MMTS packet IDs, alone or with extraction.
 -h, --help    Show help
 )";
 

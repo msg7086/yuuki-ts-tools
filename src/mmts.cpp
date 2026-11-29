@@ -1,4 +1,5 @@
 #include "mmts.hpp"
+#include "check.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -17,6 +18,7 @@ constexpr size_t max_unit = 4 * 1024 * 1024;
 uint16_t be16(Bytes b, size_t i) { return uint16_t((b[i] << 8) | b[i + 1]); }
 uint32_t be32(Bytes b, size_t i) { return (uint32_t(be16(b, i)) << 16) | be16(b, i + 2); }
 struct Invalid : std::runtime_error { using std::runtime_error::runtime_error; };
+struct Unsupported : Invalid { using Invalid::Invalid; };
 
 // A bounded cursor keeps the variable-length MMT tables readable.
 struct Reader {
@@ -55,6 +57,7 @@ struct Fragments {
     std::vector<uint8_t> data;
     uint32_t sequence = 0, mpu = 0, movie = 0, sample = 0, first_offset = 0;
     std::optional<bool> fixed_offsets;
+    bool seen_start = false;
     PacketTime time;
     void clear() { data.clear(); }
     bool accepts_offset(uint32_t offset) {
@@ -143,7 +146,11 @@ MmtsResult Parser::read(std::istream& input, Bytes initial) {
         while (pos + 4 <= size) {
             Bytes b(buffer.data() + pos, size - pos);
             if (!tlv_header(b) || lost) {
-                if (!lost) { warning_("TLV synchronization lost at byte " + std::to_string(base + pos)); discard_fragments(); lost = true; }
+                if (!lost) {
+                    if (options_.check) options_.check->event("TLV_SYNC_LOSS", base + pos);
+                    else warning_("TLV synchronization lost at byte " + std::to_string(base + pos));
+                    discard_fragments(); lost = true;
+                }
                 if (!eof && b.size() < 3 * 65539) break;
                 if (!sync_at(b)) { ++pos; continue; }
                 lost = false;
@@ -151,7 +158,13 @@ MmtsResult Parser::read(std::istream& input, Bytes initial) {
             const size_t length = be16(b, 2);
             if (length + 4 > b.size()) break;
             try { tlv(b[1], b.subspan(4, length), base + pos); }
-            catch (const Invalid& e) { warning_(std::string(e.what()) + " at byte " + std::to_string(base + pos)); }
+            catch (const Unsupported& e) {
+                if (options_.check) options_.check->event(e.what(), base + pos, -1, false);
+                else warning_(std::string(e.what()) + " at byte " + std::to_string(base + pos));
+            } catch (const Invalid& e) {
+                if (options_.check) options_.check->event(e.what(), base + pos);
+                else warning_(std::string(e.what()) + " at byte " + std::to_string(base + pos));
+            }
             ++result_.packets;
             pos += 4 + length;
         }
@@ -165,12 +178,16 @@ MmtsResult Parser::read(std::istream& input, Bytes initial) {
         if (input.bad() || (input.fail() && !input.eof())) throw std::runtime_error("Input read failed");
         result_.bytes += got; size += got; eof = input.eof();
     }
-    if (size) warning_("Incomplete trailing TLV packet ignored");
+    if (size && options_.check) options_.check->event("TLV_TRAILING_BYTES", base, -1, false);
+    else if (size) warning_("Incomplete trailing TLV packet ignored");
     for (const auto& [id, flow] : flows_) {
         (void)id;
         for (const auto& [pid, unit] : flow.captions)
-            if (!unit.data.empty()) warning_(std::string("Incomplete trailing MMTS ") +
-                    (media_ ? "MFU" : "subtitle") + " on packet ID " + std::to_string(pid));
+            if (!unit.data.empty()) {
+                if (options_.check) options_.check->event("MMT_TRAILING_FRAGMENT", unit.time.offset, pid, false);
+                else warning_(std::string("Incomplete trailing MMTS ") + (media_ ? "MFU" : "subtitle") +
+                              " on packet ID " + std::to_string(pid));
+            }
     }
     return std::move(result_);
 }
@@ -211,8 +228,18 @@ uint32_t Parser::bind_context(uint16_t cid, const std::string& address) {
         }
         if (selected_flow_ == cid) {
             selected_flow_ = endpoint->second;
-            to.captions = std::move(from.captions);
-            to.last_sequence = std::move(from.last_sequence);
+            if (!options_.check) {
+                to.captions = std::move(from.captions);
+                to.last_sequence = std::move(from.last_sequence);
+            }
+        }
+        if (options_.check) {
+            // The same endpoint may have been seen as both IP and provisional HCIP.
+            for (const auto& [pid, seq] : from.last_sequence)
+                if (!to.last_sequence.contains(pid) || int32_t(seq - to.last_sequence[pid]) > 0) {
+                    to.last_sequence[pid] = seq;
+                    to.captions[pid] = std::move(from.captions[pid]);
+                }
         }
         for (auto& [pid, unit] : from.messages) {
             auto& other = to.messages[pid];
@@ -231,14 +258,14 @@ void Parser::tlv(unsigned type, Bytes b, uint64_t offset) {
         Reader r{b}; const auto cid = r.u16() >> 4; const auto header = r.u8();
         if (header == 0x60) {
             const auto ip = r.take(38), ports = r.take(4);
-            if ((ip[0] >> 4) != 6 || ip[4] != 17) throw Invalid("Unsupported compressed IPv6 header");
+            if ((ip[0] >> 4) != 6 || ip[4] != 17) throw Unsupported("Unsupported compressed IPv6 header");
             std::string address(reinterpret_cast<const char*>(ip.data() + 6), 32);
             address.append(reinterpret_cast<const char*>(ports.data()), ports.size());
             flow_id = bind_context(cid, address);
         } else if (header == 0x61) {
             const auto context = contexts_.find(cid);
             flow_id = context == contexts_.end() ? cid : context->second;
-        } else throw Invalid("Unsupported compressed IPv4 header (HCIP 0x20/0x21)");
+        } else throw Unsupported("Unsupported compressed IPv4 header (HCIP 0x20/0x21)");
         b = r.bytes;
     } else if (type == 1 || type == 2) {
         Reader r{b}; std::string address;
@@ -293,6 +320,26 @@ void Parser::mmtp(uint32_t flow_id, Bytes b, uint64_t offset) {
     if (!flow.first) { flow.first = clock; flow.first_offset = offset; }
     flow.clock = clock;
     flow.last_offset = offset;
+    if (auto* check = options_.check) {
+        auto [it, first] = flow.last_sequence.try_emplace(pid, sequence);
+        if (!first) {
+            const uint32_t step = sequence - it->second;
+            if (step == 0) { check->event("MMT_DUPLICATE", offset, pid, false); return; }
+            if (step > 0x80000000u) { check->event("MMT_OUT_OF_ORDER", offset, pid); return; }
+            if (step != 1) {
+                check->event("MMT_SEQUENCE_GAP", offset, pid);
+                flow.captions.erase(pid);
+                flow.messages.erase(pid);
+            }
+            it->second = sequence;
+        }
+        PacketTime time{};
+        time.offset = offset;
+        if (scrambled) { check->event("MMT_SCRAMBLED", offset, pid, false); flow.captions.erase(pid); }
+        else if (type == 0) mpu(flow, pid, r.bytes, sequence, time);
+        else if (type == 2) signaling(flow_id, pid, r.bytes, sequence);
+        return;
+    }
     if (selected_flow_ == flow_id) result_.end = clock;
     if (type == 2) {
         if (!scrambled) signaling(flow_id, pid, r.bytes, sequence);
@@ -344,7 +391,7 @@ void Parser::message(uint32_t flow_id, Bytes b) {
     while (!r.bytes.empty()) {
         const auto id = r.u8(); r.u8(); const auto table = r.sized16();
         if (id == 0x20) mpt(flow_id, table);
-        else if (id >= 0x11 && id <= 0x1f) throw Invalid("Subset MPT is not supported");
+        else if (id >= 0x11 && id <= 0x1f) throw Unsupported("Subset MPT is not supported");
     }
 }
 
@@ -359,10 +406,10 @@ void Parser::mpt(uint32_t flow_id, Bytes b) {
     const Time clock = *flows_[flow_id].clock;
     auto epoch = ntp_epoch_;
     for (unsigned i = 0; i < count; ++i) {
-        if (r.u8() != 0) throw Invalid("Unsupported MMT asset identifier");
+        if (r.u8() != 0) throw Unsupported("Unsupported MMT asset identifier");
         r.take(4); r.sized8(); const auto type = r.take(4);
         Asset asset; asset.info.asset_type.assign(reinterpret_cast<const char*>(type.data()), 4);
-        if (r.u8() & 1) throw Invalid("MMT asset clock relation is not supported");
+        if (r.u8() & 1) throw Unsupported("MMT asset clock relation is not supported");
         const auto locations = r.u8(); std::vector<uint16_t> pids;
         for (unsigned j = 0; j < locations; ++j) {
             switch (r.u8()) {
@@ -372,7 +419,7 @@ void Parser::mpt(uint32_t flow_id, Bytes b) {
             case 3: r.take(6); break;
             case 4: r.take(36); break;
             case 5: r.sized8(); break;
-            default: throw Invalid("Unsupported MMT asset location");
+            default: throw Unsupported("Unsupported MMT asset location");
             }
         }
         Reader descriptors{r.sized16()};
@@ -432,7 +479,7 @@ void Parser::mpt(uint32_t flow_id, Bytes b) {
 
 void Parser::mpu(Flow& flow, uint16_t pid, Bytes b, uint32_t sequence, PacketTime time) {
     auto previous = flow.last_sequence.find(pid);
-    if (previous != flow.last_sequence.end() && previous->second == sequence) return;
+    if (!options_.check && previous != flow.last_sequence.end() && previous->second == sequence) return;
     if (media_ && previous != flow.last_sequence.end() && sequence != previous->second + 1) {
         flow.captions[pid].clear();
         if (media_->reset) media_->reset(pid);
@@ -447,21 +494,33 @@ void Parser::mpu(Flow& flow, uint16_t pid, Bytes b, uint32_t sequence, PacketTim
     auto data_unit = [&](Bytes bytes) {
         Reader d{bytes}; const auto movie = d.u32(), sample = d.u32(), offset = d.u32(); d.take(2);
         // A recording can start in the middle of a large video MFU.
-        if (media_ && part >= 2 && unit.data.empty()) return;
+        if ((media_ || options_.check) && part >= 2 && unit.data.empty()) {
+            if (options_.check && unit.seen_start) {
+                options_.check->event("MMT_ORPHAN_FRAGMENT", time.offset, pid);
+                unit.seen_start = false;
+            }
+            return;
+        }
         if (part < 2) {
-            if (!unit.data.empty())
+            unit.seen_start = true;
+            if (!unit.data.empty() && options_.check)
+                options_.check->event("MMT_FRAGMENT_INCOMPLETE", time.offset, pid);
+            else if (!unit.data.empty())
                 warning_(std::string(media_ ? "New MFU replaced an incomplete MMTS MFU" :
                         "New subtitle unit replaced an incomplete MMTS subtitle") + " on packet ID " + std::to_string(pid));
             unit.mpu = mpu_sequence; unit.movie = movie; unit.sample = sample; unit.time = time;
             unit.first_offset = offset; unit.fixed_offsets.reset();
         } else if (mpu_sequence != unit.mpu || movie != unit.movie || sample != unit.sample ||
                    !unit.accepts_offset(offset)) {
-            unit.clear(); warning_(media_ ? "Mismatched MMTS MFU fragments discarded" :
+            unit.clear();
+            if (options_.check) options_.check->event("MMT_FRAGMENT_MISMATCH", time.offset, pid);
+            else warning_(media_ ? "Mismatched MMTS MFU fragments discarded" :
                                   "Mismatched MMTS subtitle fragments discarded"); return;
         }
         const bool was_pending = !unit.data.empty();
         if (unit.append(d.bytes, part, sequence)) {
             auto data = std::move(unit.data); unit.clear();
+            if (options_.check) return;
             if (media_) media_->unit(pid, data);
             else caption(pid, mpu_sequence, data, unit.time);
         } else if (part >= 2 && was_pending && unit.data.empty()) warning_("Missing MMTS subtitle fragment; unit discarded");
