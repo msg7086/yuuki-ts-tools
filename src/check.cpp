@@ -33,17 +33,22 @@ bool StreamCheck::summary(std::ostream& out) const {
 
 void StreamCheck::reset() { pids_.clear(); }
 
-void StreamCheck::packet(Bytes b, uint64_t offset) {
+void StreamCheck::packet(Demuxer& reader, Bytes b, uint64_t offset) {
     const uint16_t pid = ((b[1] & 31) << 8) | b[2];
     const unsigned afc = (b[3] >> 4) & 3;
     auto& state = pids_[pid];
+    auto invalidate = [&] {
+        if (auto it = reader.assembly_.find(pid); it != reader.assembly_.end()) it->second.clear();
+    };
     if (b[1] & 0x80) {
         event("TS_TEI", offset, pid);
+        invalidate();
         state = {};
         return;
     }
     if (!afc || (afc == 2 && b[4] != 183) || (afc == 3 && b[4] > 182)) {
         event("TS_ADAPTATION_LENGTH", offset, pid);
+        invalidate();
         state = {};
         return;
     }
@@ -51,6 +56,7 @@ void StreamCheck::packet(Bytes b, uint64_t offset) {
     const unsigned flags = (afc & 2) && b[4] ? b[5] : 0;
     if ((afc & 2) && !valid_adaptation(b.subspan(5, b[4]))) {
         event("TS_ADAPTATION_LENGTH", offset, pid);
+        invalidate();
         state = {};
         return;
     }
@@ -65,13 +71,38 @@ void StreamCheck::packet(Bytes b, uint64_t offset) {
         event("TS_DUPLICATE", offset, pid, false);
         return;
     }
-    if (same && state.repeated) event("TS_EXCESS_DUPLICATE", offset, pid);
-    else if (flags & 0x80) event("TS_DECLARED_DISCONTINUITY", offset, pid, false);
-    else if (state.cc >= 0 && cc != ((state.cc + int(payload)) & 15))
+    if (same && state.repeated) {
+        event("TS_EXCESS_DUPLICATE", offset, pid);
+        return;
+    }
+    if (flags & 0x80) {
+        event("TS_DECLARED_DISCONTINUITY", offset, pid, false);
+        invalidate();
+    } else if (state.cc >= 0 && cc != ((state.cc + int(payload)) & 15)) {
         event("TS_CC_MISMATCH", offset, pid);
+        invalidate();
+    }
     state.cc = cc;
     state.repeated = same;
     if (payload) std::copy(b.begin(), b.end(), state.last.begin());
     else state.last[0] = 0;
+    const auto kind = reader.kinds_[pid];
+    if (!payload || kind == Demuxer::Kind::skip) return;
+    if (b[3] & 0xc0) {
+        invalidate();
+        event("TS_SCRAMBLED_PAYLOAD", offset, pid, false);
+        return;
+    }
+    auto data = b.subspan(afc & 2 ? 5 + b[4] : 4);
+    const bool start = b[1] & 0x40;
+    auto& unit = reader.assembly_[pid];
+    reader.check_pid_ = pid;
+    reader.check_offset_ = offset;
+    if (kind == Demuxer::Kind::section) reader.section_bytes(pid, unit, data, start);
+    else {
+        PacketTime time{};
+        time.offset = offset;
+        reader.pes_bytes(pid, unit, data, start, time);
+    }
 }
 }

@@ -84,6 +84,9 @@ Demuxer::Demuxer(TransportOptions options, Warning warning,
                  std::function<void(const CaptionPacket&)> on_caption, ElementaryConsumer* media)
     : options_(options), warning_(std::move(warning)), on_caption_(std::move(on_caption)), media_(media) {
     kinds_[0] = Kind::section;
+    if (options_.check) warning_ = [this](const std::string& message) {
+        options_.check->event(message.c_str(), check_offset_, check_pid_);
+    };
     if (options_.pid && *options_.pid < kinds_.size()) kinds_[*options_.pid] = Kind::caption;
 }
 
@@ -158,7 +161,7 @@ void Demuxer::read(const std::filesystem::path& path) {
             if (prefix) arrival = ((uint32_t(buffer[pos]) << 24) | (uint32_t(buffer[pos + 1]) << 16) |
                                    (uint32_t(buffer[pos + 2]) << 8) | buffer[pos + 3]) & 0x3fffffff;
             const Bytes bytes(buffer.data() + pos + prefix, 188);
-            if (options_.check) options_.check->packet(bytes, base + pos);
+            if (options_.check) options_.check->packet(*this, bytes, base + pos);
             else packet(bytes, base + pos, arrival);
             ++packets_read_;
             pos += stride;
@@ -171,7 +174,9 @@ void Demuxer::read(const std::filesystem::path& path) {
     else if (remaining) warning_("Incomplete trailing TS packet ignored");
     for (auto& [pid, a] : assembly_) {
         if (!a.collecting || a.data.empty()) continue;
-        if (kinds_[pid] != Kind::av && a.expected && *a.expected == 0) emit_pes(pid, a);
+        if (options_.check) {
+            options_.check->event("TS_TRAILING_UNIT", base, pid, false);
+        } else if (kinds_[pid] != Kind::av && a.expected && *a.expected == 0) emit_pes(pid, a);
         else warning_("Incomplete trailing unit on PID " + std::to_string(pid) + " ignored");
     }
 }
@@ -285,10 +290,53 @@ void Demuxer::section_bytes(uint16_t pid, Assembly& a, Bytes b, bool start) {
     } else if (a.collecting) append(b, false);
 }
 
+void Demuxer::check_routes() {
+    decltype(kinds_) next{};
+    next[0] = Kind::section;
+    for (const auto& [pid, program] : checked_pmts_) {
+        next[pid] = Kind::section;
+        for (const auto& s : program.streams)
+            if (is_video(s.type) || is_audio(s.type) || s.type == 6 || s.type == 0x90)
+                next[s.pid] = Kind::av;
+    }
+    for (auto& [pid, a] : assembly_) if (next[pid] != kinds_[pid]) a.clear();
+    kinds_ = next;
+}
+
+void Demuxer::check_pat(Bytes b) {
+    if (b.size() < 12 || (b.size() - 12) % 4 || b[6] > b[7]) { warning_("Invalid PAT length"); return; }
+    const int version = (be16(b, 3) << 5) | ((b[5] >> 1) & 31);
+    if (version != pat_version_) { pat_parts_.clear(); pat_version_ = version; }
+    auto [it, added] = pat_parts_.try_emplace(b[6]);
+    if (!added) return;
+    for (size_t i = 8; i + 4 <= b.size() - 4; i += 4)
+        if (be16(b, i)) it->second.emplace_back(be16(b, i), be16(b, i + 2) & 0x1fff);
+    if (pat_parts_.size() != size_t(b[7]) + 1) return;
+    decltype(checked_pmts_) next;
+    for (const auto& [part, entries] : pat_parts_) {
+        (void)part;
+        for (auto [service, pid] : entries) {
+            auto old = checked_pmts_.find(pid);
+            next.emplace(pid, old != checked_pmts_.end() && old->second.service == service ?
+                         std::move(old->second) : CheckedProgram{service});
+        }
+    }
+    checked_pmts_ = std::move(next);
+    check_routes();
+}
+
 void Demuxer::section(uint16_t pid, Bytes b) {
-    if (b.size() < 8 || !(b[1] & 0x80) || !(b[5] & 1)) return;
-    if (mpeg_crc(b) != 0) { warning_("PSI CRC mismatch on PID " + std::to_string(pid)); return; }
+    if (b.size() < 8) return;
+    if (!options_.check && (!(b[1] & 0x80) || !(b[5] & 1))) return;
+    if (mpeg_crc(b) != 0) {
+        if (options_.check) options_.check->event("PSI_CRC_ERROR", check_offset_, pid);
+        else warning_("PSI CRC mismatch on PID " + std::to_string(pid));
+        return;
+    }
+    if (!(b[1] & 0x80) || b[0] != (pid == 0 ? 0 : 2)) { warning_("Invalid program table header"); return; }
+    if (!(b[5] & 1)) return;
     if (pid == 0 && b[0] == 0) {
+        if (options_.check) { check_pat(b); return; }
         for (size_t i = 8; i + 4 <= b.size() - 4; i += 4) {
             const uint16_t service = be16(b, i), pmt = be16(b, i + 2) & 0x1fff;
             if (!service || (options_.service && service != *options_.service) || (service_ && service != *service_)) continue;
@@ -300,9 +348,12 @@ void Demuxer::section(uint16_t pid, Bytes b) {
             }
             break;
         }
-    } else if (pmt_pid_ && pid == *pmt_pid_ && b[0] == 2 && b.size() >= 16 && be16(b, 3) == service_) {
+    } else if (b[0] == 2 && (options_.check ? checked_pmts_.contains(pid) :
+                             (pmt_pid_ && pid == *pmt_pid_ && be16(b, 3) == service_))) {
+        if (b.size() < 16) { warning_("Invalid PMT length"); return; }
+        if (options_.check && be16(b, 3) != checked_pmts_.at(pid).service) return;
         const int version = (b[5] >> 1) & 31;
-        if (pmt_version_ == version) return;
+        if ((options_.check ? checked_pmts_.at(pid).version : pmt_version_) == version) return;
         if (b[6] || b[7]) { warning_("Multi-section PMT is not supported"); return; }
         size_t pos = 12 + (be16(b, 10) & 0x0fff);
         std::vector<StreamInfo> streams;
@@ -311,7 +362,8 @@ void Demuxer::section(uint16_t pid, Bytes b) {
             StreamInfo info{uint16_t(be16(b, pos + 1) & 0x1fff), b[pos]};
             const size_t end = pos + 5 + (be16(b, pos + 3) & 0x0fff);
             if (end > b.size() - 4) { warning_("Invalid PMT ES descriptors"); return; }
-            for (size_t d = pos + 5; d + 2 <= end;) {
+            for (size_t d = pos + 5; d < end;) {
+                if (end - d < 2) { warning_("Truncated PMT descriptor"); return; }
                 const size_t next = d + 2 + b[d + 1];
                 if (next > end) { warning_("Truncated PMT descriptor"); return; }
                 if (b[d] == 0x52 && b[d + 1] >= 1) info.component_tag = b[d + 2];
@@ -321,6 +373,13 @@ void Demuxer::section(uint16_t pid, Bytes b) {
             streams.push_back(info); pos = end;
         }
         if (pos != b.size() - 4) { warning_("Invalid PMT trailing bytes"); return; }
+        if (options_.check) {
+            auto& program = checked_pmts_.at(pid);
+            program.streams = std::move(streams);
+            program.version = version;
+            check_routes();
+            return;
+        }
         const uint16_t next_pcr = be16(b, 8) & 0x1fff;
         auto next_kinds = kinds_;
         for (const auto& old : streams_) next_kinds[old.pid] = Kind::skip;
@@ -360,12 +419,14 @@ void Demuxer::section(uint16_t pid, Bytes b) {
 void Demuxer::pes_bytes(uint16_t pid, Assembly& a, Bytes b, bool start, PacketTime time) {
     if (start) {
         if (a.collecting && !a.data.empty()) {
-            if (a.expected && *a.expected == 0 && kinds_[pid] != Kind::av) emit_pes(pid, a);
+            if (options_.check) options_.check->event("PES_INCOMPLETE", a.time.offset, pid);
+            else if (a.expected && *a.expected == 0 && kinds_[pid] != Kind::av) emit_pes(pid, a);
             else { warning_("Incomplete PES before next start on PID " + std::to_string(pid)); reset_media(pid); }
         }
         a.clear(); a.collecting = true; a.time = time;
     }
     if (!a.collecting) return;
+    if (options_.check) a.received += b.size();
     // AV streams need at most the PES header, never the elementary payload.
     const bool av = kinds_[pid] == Kind::av;
     size_t take = b.size();
@@ -378,7 +439,8 @@ void Demuxer::pes_bytes(uint16_t pid, Assembly& a, Bytes b, bool start, PacketTi
     if (a.data[0] || a.data[1] || a.data[2] != 1) {
         std::ostringstream message;
         message << "Invalid PES start code on PID 0x" << std::hex << pid << std::dec << " at byte " << a.time.offset;
-        warning_(message.str());
+        if (options_.check) options_.check->event("PES_START_CODE", a.time.offset, pid);
+        else warning_(message.str());
         a.clear(); return;
     }
     if (!a.expected) {
@@ -386,7 +448,16 @@ void Demuxer::pes_bytes(uint16_t pid, Assembly& a, Bytes b, bool start, PacketTi
         a.expected = length ? size_t(length) + 6 : 0;
         if (*a.expected && a.data.size() > *a.expected) a.data.resize(*a.expected);
     }
-    if (av) {
+    if (options_.check) {
+        // Keep the header only, but count the complete body of bounded PES packets.
+        if (!*a.expected || a.received >= *a.expected) {
+            if (*a.expected || !has_pes_header(a.data[3]) ||
+                (a.data.size() >= 9 && a.data.size() >= size_t(9 + a.data[8]))) {
+                emit_pes(pid, a);
+                a.clear();
+            }
+        }
+    } else if (av) {
         if (a.data.size() >= 9 && a.data.size() >= size_t(9 + a.data[8])) { emit_pes(pid, a); a.clear(); }
     } else if (*a.expected && a.data.size() == *a.expected) { emit_pes(pid, a); a.clear(); }
 }

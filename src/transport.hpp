@@ -74,6 +74,7 @@ public:
     [[nodiscard]] unsigned segment() const { return segment_; }
 
 private:
+    friend class StreamCheck;
     enum class Kind : uint8_t { skip, section, caption, av, elementary };
     struct Assembly {
         std::vector<uint8_t> data;
@@ -82,7 +83,8 @@ private:
         int cc = -1;
         std::array<uint8_t, 188> last_packet{};
         bool collecting = false;
-        void clear() { data.clear(); expected.reset(); collecting = false; }
+        size_t received = 0;
+        void clear() { data.clear(); expected.reset(); collecting = false; received = 0; }
     };
     TransportOptions options_;
     Warning warning_;
@@ -98,6 +100,14 @@ private:
     uint64_t bytes_read_ = 0, packets_read_ = 0;
     int packet_size_ = 0;
     int pmt_version_ = -1;
+    struct CheckedProgram { uint16_t service; int version = -1; std::vector<StreamInfo> streams = {}; };
+    std::map<uint16_t, CheckedProgram> checked_pmts_;
+    std::map<unsigned, std::vector<std::pair<uint16_t, uint16_t>>> pat_parts_;
+    int pat_version_ = -1;
+    uint16_t check_pid_ = 0;
+    uint64_t check_offset_ = 0;
+    void check_pat(Bytes section);
+    void check_routes();
     unsigned segment_ = 0;
     void packet(Bytes bytes, uint64_t offset, std::optional<uint32_t> ats);
     void section_bytes(uint16_t pid, Assembly& a, Bytes bytes, bool start);
