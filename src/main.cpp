@@ -78,8 +78,8 @@ void convert(const fs::path& input, fs::path output, const fs::path& trace,
     };
     auto notice = [&](const std::string& message) { newline(); std::cout << message << '\n' << std::flush; };
     Warning warn = [&](const std::string& message) {
-        if (++warnings <= 12) { newline(); std::cerr << "warning: " << message << '\n'; }
-        else if (warnings == 13) { newline(); std::cerr << "warning: further messages suppressed; total reported at end\n"; }
+        if (++warnings <= 12) { newline(); std::cerr << warning_label << ' ' << message << '\n'; }
+        else if (warnings == 13) { newline(); std::cerr << warning_label << " further messages suppressed; total reported at end\n"; }
     };
     std::unique_ptr<OutputFile> ass_file, trace_file;
     if (!subtitles.list) ass_file = std::make_unique<OutputFile>(output);
@@ -170,7 +170,7 @@ int run(const std::vector<std::string>& args) {
     size_t failed = 0;
     for (const auto& input : inputs) {
         try { convert(input, output, trace, transport, subtitles); }
-        catch (const std::exception& e) { ++failed; std::cerr << "error: " << utf8(input) << ": " << e.what() << '\n'; }
+        catch (const std::exception& e) { ++failed; std::cerr << error_label << ' ' << utf8(input) << ": " << e.what() << '\n'; }
     }
     if (inputs.size() > 1)
         std::cout << "[ Info ] " << inputs.size() - failed << " succeeded, " << failed << " failed\n";

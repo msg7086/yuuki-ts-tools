@@ -196,7 +196,7 @@ bool print_delays(const Delays& results) {
         if (r.value) std::cout << "Track " << index << " delay " << delay_ms(*r.value) << " ms"
             << " (audio PTS " << r.audio_pts << " us at byte " << r.audio_offset
             << ", video PTS " << r.video_pts << " us at byte " << r.video_offset << ")\n";
-        else { std::cerr << "Track " << index << ": " << r.reason << '\n'; complete = false; }
+        else { std::cerr << "Track " << index << ": " << DiagnosticLabel{r.reason} << '\n'; complete = false; }
     }
     return complete;
 }
@@ -386,7 +386,7 @@ int run(const std::vector<std::string>& args) {
         bool skipped = false;
         auto titles = disc_titles(input, [&](const std::string& message) {
             skipped = true;
-            std::cerr << "warning: " << message << '\n';
+            std::cerr << warning_label << ' ' << message << '\n';
         });
         if (positional.size() == 1 && !automatic && !check) {
             for (size_t i = 0; i < titles.size(); ++i) {
@@ -424,8 +424,8 @@ int run(const std::vector<std::string>& args) {
 
     unsigned warnings = 0;
     Warning warn = [&](const std::string& message) {
-        if (++warnings <= 16) std::cerr << "warning: " << message << '\n';
-        else if (warnings == 17) std::cerr << "warning: further messages suppressed\n";
+        if (++warnings <= 16) std::cerr << warning_label << ' ' << message << '\n';
+        else if (warnings == 17) std::cerr << warning_label << " further messages suppressed\n";
     };
     if (playlist) {
         const bool damaged = run_playlist(input, std::move(requests), automatic, check, list, warn);

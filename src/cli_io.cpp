@@ -1,6 +1,7 @@
 #include "cli_io.hpp"
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #ifdef _WIN32
@@ -8,11 +9,49 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 
 namespace ts_tools {
 namespace fs = std::filesystem;
+
+namespace {
+#ifdef _WIN32
+struct ConsoleColor {
+    HANDLE handle;
+    DWORD initial_mode = 0;
+    bool enabled = false, changed = false;
+
+    explicit ConsoleColor(DWORD id) : handle(GetStdHandle(id)) {
+        if (!GetConsoleMode(handle, &initial_mode)) return;
+        const DWORD mode = initial_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        if (mode != initial_mode) changed = SetConsoleMode(handle, mode) != 0;
+        enabled = mode == initial_mode || changed;
+    }
+    ~ConsoleColor() { if (changed) SetConsoleMode(handle, initial_mode); }
+};
+#endif
+
+bool uses_color(const std::ostream& out) {
+    if (&out != &std::cout && &out != &std::cerr) return false;
+    if (const char* no = std::getenv("NO_COLOR"); no && *no) return false;
+    if (const char* term = std::getenv("TERM"); term && std::string_view(term) == "dumb") return false;
+#ifdef _WIN32
+    static const ConsoleColor output(STD_OUTPUT_HANDLE), error(STD_ERROR_HANDLE);
+    return &out == &std::cout ? output.enabled : error.enabled;
+#else
+    return isatty(&out == &std::cout ? STDOUT_FILENO : STDERR_FILENO) != 0;
+#endif
+}
+}
+
+std::ostream& operator<<(std::ostream& out, DiagnosticLabel label) {
+    if (!uses_color(out)) return out << label.text;
+    return out << (label.severity == Severity::error ? "\x1b[31m" : "\x1b[33m") << label.text << "\x1b[39m";
+}
+
 std::string utf8(const fs::path& path) {
     const auto value = path.u8string();
     return std::string(reinterpret_cast<const char*>(value.data()), value.size());
@@ -76,7 +115,7 @@ void OutputFile::commit() {
 }
 static int guarded_cli(const std::vector<std::string>& args, Command run) {
     try { return run(args); }
-    catch (const std::exception& e) { std::cerr << "error: " << e.what() << '\n'; return 1; }
+    catch (const std::exception& e) { std::cerr << error_label << ' ' << e.what() << '\n'; return 1; }
 }
 #ifdef _WIN32
 int cli_main(int argc, wchar_t** argv, Command run) {

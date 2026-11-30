@@ -11,6 +11,14 @@ std::filesystem::path path_from_utf8(const std::string& text);
 unsigned number(std::string_view text, unsigned maximum);
 bool same_path(const std::filesystem::path& a, const std::filesystem::path& b);
 
+enum class Severity { error, warning };
+struct DiagnosticLabel {
+    std::string_view text;
+    Severity severity = Severity::error;
+};
+inline constexpr DiagnosticLabel error_label{"error:"}, warning_label{"warning:", Severity::warning};
+std::ostream& operator<<(std::ostream& out, DiagnosticLabel label);
+
 class OutputFile {
 public:
     explicit OutputFile(std::filesystem::path destination);

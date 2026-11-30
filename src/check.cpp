@@ -1,4 +1,5 @@
 #include "check.hpp"
+#include "cli_io.hpp"
 #include <algorithm>
 
 namespace ts_tools {
@@ -18,14 +19,19 @@ bool valid_adaptation(Bytes field) {
 void StreamCheck::event(const char* name, uint64_t offset, int pid, bool error) {
     if (error) ++errors_;
     if (++counts_[name] <= 12) {
-        log_ << name << " at byte " << offset;
+        if (!heading_.empty()) { log_ << heading_ << '\n'; heading_.clear(); }
+        if (error) log_ << DiagnosticLabel{name};
+        else log_ << name;
+        log_ << " at byte " << offset;
         if (pid >= 0) log_ << " PID 0x" << std::hex << pid << std::dec;
         log_ << '\n';
     }
 }
 
 bool StreamCheck::summary(std::ostream& out) const {
-    out << "Check: " << errors_ << " error(s)";
+    out << "Check: ";
+    if (errors_) out << DiagnosticLabel{std::to_string(errors_) + " error(s)"};
+    else out << "0 error(s)";
     for (const auto& [name, count] : counts_) out << "  " << name << '=' << count;
     out << '\n';
     return errors_ != 0;

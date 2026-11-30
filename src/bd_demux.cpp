@@ -4,7 +4,6 @@
 #include "check.hpp"
 
 #include <algorithm>
-#include <sstream>
 #include <stdexcept>
 
 namespace ts_tools {
@@ -202,8 +201,8 @@ bool check_playlist(const BdPlaylist& pl, std::ostream& out, std::ostream& log) 
         if (item.in != clip.start || item.out != clip.end)
             throw std::runtime_error("Playlist check requires full-clip PlayItems: " + item.clip);
         if (!checked.insert(item.clip).second) continue;
-        std::ostringstream events;
-        StreamCheck report(events);
+        const auto heading = "PlayItem " + std::to_string(i + 1) + " (" + item.clip + ".m2ts)";
+        StreamCheck report(log, heading);
         const auto size = std::filesystem::file_size(clip.stream);
         if (size != clip.expected_bytes) report.event("BDMV_CLIP_LENGTH", std::min<uint64_t>(size, clip.expected_bytes));
         TransportOptions options;
@@ -213,8 +212,6 @@ bool check_playlist(const BdPlaylist& pl, std::ostream& out, std::ostream& log) 
         Demuxer reader(options, {}, {});
         if (size >= 384) reader.read(clip.stream);
         if (!reader.has_pmt()) report.event("BDMV_MISSING_PMT", 0);
-        const auto heading = "PlayItem " + std::to_string(i + 1) + " (" + item.clip + ".m2ts)";
-        if (!events.str().empty()) log << heading << '\n' << events.str();
         out << heading << "  ";
         damaged |= report.summary(out);
     }
