@@ -64,7 +64,7 @@ Request parse_request(std::string selector, fs::path path) {
 struct OutputPart {
     uint64_t begin = 0;
     std::optional<AacLayout> layout;
-    std::optional<Time> pts;
+    size_t source_part = 0;
     unsigned clock_segment = 0;
     std::unique_ptr<OutputFile> file; // The first part uses the original staging file.
     fs::path destination;
@@ -81,7 +81,7 @@ struct Output {
         : path(std::move(dest)), info(t.info), file(path),
           writer(t.format, std::move(ext), file.stream, std::move(warn)) {
         if (split && t.format.is_aac()) {
-            writer.split_audio([this](const AacLayout& layout, std::optional<Time> pts) -> std::ostream* {
+            writer.split_audio([this](const AacLayout& layout, size_t source_part) -> std::ostream* {
                 if (parts.back().layout && parts.back().begin < writer.bytes_written()) {
                     stage(parts.back()).seal();
                     auto& part = parts.emplace_back();
@@ -90,7 +90,7 @@ struct Output {
                 }
                 auto& part = parts.back();
                 part.layout = layout;
-                part.pts = pts;
+                part.source_part = source_part;
                 part.clock_segment = clock_segment;
                 return &stage(part).stream;
             });
@@ -201,7 +201,7 @@ fs::path Output::part_path(size_t index) const {
     if (index == 0) name += tag;
     auto target = path.parent_path() / path_from_utf8(name + utf8(path.extension()));
     if (!keep_video_pts || index == 0) return target;
-    return delay_filename(target, delay_ms(*parts[index].pts - *keep_video_pts));
+    return delay_filename(target, delay_ms(*writer.part_pts(parts[index].source_part) - *keep_video_pts));
 }
 
 struct Planned { const Track* track; fs::path path; std::string ext; };
@@ -268,7 +268,7 @@ void extract_media(const InputFiles& input, const TransportOptions& options, Out
         [&](uint16_t pid, Bytes bytes, const PacketTime& time) {
             for (auto* o : routes.at(pid)) {
                 o->clock_segment = time.segment;
-                o->writer.write(bytes, time.pts);
+                o->writer.write(bytes, time);
             }
         }};
     Demuxer extract(options, warn, {}, &media);
@@ -328,7 +328,8 @@ void publish_outputs(Outputs& outputs, bool automatic, const Warning& warn, cons
                     std::cout << " AAC profile " << part.layout->profile << ", " << part.layout->rate
                               << " Hz, channel config " << part.layout->channels;
                 else std::cout << " AAC configuration unknown";
-                if (part.pts) std::cout << ", source PTS " << *part.pts << " us";
+                if (auto pts = o->writer.part_pts(part.source_part)) std::cout << ", source PTS " << *pts << " us";
+                else std::cout << ", source PTS unknown";
             }
             std::cout << '\n';
         }
@@ -609,7 +610,7 @@ int run(const std::vector<std::string>& args) {
         if (!o->keep_video_pts) continue;
         for (size_t i = 1; i < o->parts.size(); ++i) {
             const auto& part = o->parts[i];
-            if (!part.pts || part.clock_segment != o->parts.front().clock_segment) {
+            if (!o->writer.part_pts(part.source_part) || part.clock_segment != o->parts.front().clock_segment) {
                 std::cerr << "Cannot mark delay for part " << i + 1 << " of " << utf8(o->path)
                           << ": no source PTS on the reference video clock\n";
                 return 3;

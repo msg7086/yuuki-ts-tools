@@ -29,20 +29,21 @@ struct AacLayout {
     bool mpeg2 = false;
     bool operator==(const AacLayout&) const = default;
 };
-// Return the stream for this configuration, or nullptr to inspect without writing.
-using AudioPart = std::function<std::ostream*(const AacLayout&, std::optional<Time>)>;
+// The source PTS of a part can become known after its first frame was written.
+using AudioPart = std::function<std::ostream*(const AacLayout&, size_t part)>;
 
 class ElementaryWriter {
 public:
     ElementaryWriter(Format format, std::string suffix, std::ostream& out, Warning warning);
     ElementaryWriter(Format format, AudioPart observe, Warning warning);
-    void write(Bytes unit, std::optional<Time> pts = {});
+    void write(Bytes unit, const PacketTime& time = {});
     void split_audio(AudioPart select_part) { select_part_ = std::move(select_part); }
     void write_bd_pgs(Bytes unit, const PacketTime& time, int64_t clip_midpoint, int64_t title_origin);
     void finish();
     void reset();
     void adjust_adts(AdtsHeader header, size_t leading_bytes, int64_t frames);
     uint64_t bytes_written() const { return bytes_; }
+    std::optional<Time> part_pts(size_t part) const;
 private:
     struct AudioConfig { unsigned object_type, frequency, channels; };
     Format format_;
@@ -55,6 +56,14 @@ private:
     std::optional<Time> clock_base_;
     int64_t clock_samples_ = 0;
     unsigned clock_rate_ = 0;
+    struct PartStart {
+        std::optional<Time> pts;
+        int64_t sample;
+        std::shared_ptr<const std::optional<Time>> deferred = {};
+    };
+    std::vector<PartStart> part_starts_;
+    size_t first_unresolved_ = 0;
+    void forget_audio_clock();
     Warning warning_;
     std::optional<AudioConfig> config_;
     bool missing_config_reported_ = false;

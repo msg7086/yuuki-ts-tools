@@ -35,22 +35,29 @@ struct TrackProbe {
     std::map<uint16_t, size_t> probing;
     std::map<size_t, std::unique_ptr<ElementaryWriter>> audio;
     std::map<size_t, VideoProbe> video;
+    struct ScanPart { size_t track, part; AacLayout layout; };
+    std::vector<ScanPart> scan_parts;
 
     TrackProbe(CatalogMode mode, const Warning& warn) : mode(mode), warn(warn) {}
+
+    void print_part(const ScanPart& p) const {
+        std::cout << "a" << tracks[p.track].by_type << ": part " << p.part + 1 << ", " << aac_properties(p.layout);
+        if (auto pts = audio.at(p.track)->part_pts(p.part)) std::cout << ", source PTS " << *pts << " us";
+        else std::cout << ", source PTS unknown";
+        std::cout << '\n';
+    }
 
     void configure_audio(size_t index) {
         if (audio.contains(index)) return;
         audio[index] = std::make_unique<ElementaryWriter>(tracks[index].format,
-            [this, index](const AacLayout& layout, std::optional<Time> pts) -> std::ostream* {
+            [this, index](const AacLayout& layout, size_t part) -> std::ostream* {
                 auto& t = tracks[index];
-                const auto description = aac_properties(layout);
-                if (t.properties.empty() && layout.rate) t.properties = description;
+                if (t.properties.empty() && layout.rate) t.properties = aac_properties(layout);
                 ++t.audio_parts;
                 if (mode == CatalogMode::scan) {
-                    std::cout << "a" << t.by_type << ": part " << t.audio_parts << ", " << description;
-                    if (pts) std::cout << ", source PTS " << *pts << " us";
-                    else std::cout << ", source PTS unknown";
-                    std::cout << '\n';
+                    ScanPart row{index, part, layout};
+                    if (t.format.framing == Framing::latm_element) scan_parts.push_back(row);
+                    else print_part(row);
                 }
                 return nullptr;
             }, warn);
@@ -83,14 +90,14 @@ struct TrackProbe {
         }
     }
 
-    void unit(uint16_t pid, Bytes bytes, std::optional<Time> pts) {
+    void unit(uint16_t pid, Bytes bytes, const PacketTime& time) {
         // A single aggregate MMTS packet may deliver more units after this track is identified.
         const auto selected = probing.find(pid);
         if (selected == probing.end()) return;
         const size_t index = selected->second;
         auto& track = tracks[index];
         if (const auto it = audio.find(index); it != audio.end()) {
-            it->second->write(bytes, pts);
+            it->second->write(bytes, time);
             if (mode == CatalogMode::scan) return;
         } else if (auto v = video.find(index); v != video.end()) {
             track.properties = v->second.read(bytes);
@@ -135,7 +142,7 @@ Catalog scan_catalog(const InputFiles& input, TransportOptions options, CatalogM
         [&](uint16_t pid) { return probe.probing.contains(pid); },
         [&](uint16_t pid, Bytes b) { probe.unit(pid, b, {}); },
         [&](uint16_t pid) { probe.reset(pid); },
-        [&](uint16_t pid, Bytes b, const PacketTime& time) { probe.unit(pid, b, time.pts); }};
+        [&](uint16_t pid, Bytes b, const PacketTime& time) { probe.unit(pid, b, time); }};
     Demuxer reader(options, warn, {}, &inventory);
     ReadLimits limits;
     if (mode == CatalogMode::quick) {
@@ -146,6 +153,7 @@ Catalog scan_catalog(const InputFiles& input, TransportOptions options, CatalogM
         };
     }
     const bool eof = reader.read(input, limits);
+    for (const auto& part : probe.scan_parts) probe.print_part(part);
     if (probe.tracks.empty()) {
         if (mode == CatalogMode::quick)
             throw std::runtime_error("No track table for the selected service in quick probe (" +

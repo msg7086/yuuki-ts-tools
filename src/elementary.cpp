@@ -202,29 +202,56 @@ void ElementaryWriter::write_latm(Bytes sample) {
     put(data);
 }
 
+void ElementaryWriter::forget_audio_clock() {
+    anchors_.clear();
+    clock_base_.reset();
+    clock_samples_ = 0;
+    first_unresolved_ = part_starts_.size();
+}
+
+std::optional<Time> ElementaryWriter::part_pts(size_t part) const {
+    const auto& start = part_starts_.at(part);
+    return start.deferred && *start.deferred ? *start.deferred : start.pts;
+}
+
 void ElementaryWriter::audio_frame(AacLayout layout, uint64_t offset, unsigned samples, bool emit) {
     if (!select_part_) return;
-    // A PES timestamp applies to the first access unit starting in that PES.
+    // A PES anchor belongs to the first AU starting in the PES. A timed MFU is itself an AU.
     while (!anchors_.empty() && anchors_.front().first <= offset) {
         clock_base_ = anchors_.front().second;
+        if (format_.framing == Framing::latm_element && clock_rate_) {
+            // A recording can start mid-MPU, before its first signalled presentation time.
+            for (size_t i = first_unresolved_; i < part_starts_.size(); ++i) {
+                auto& part = part_starts_[i];
+                part.pts = *clock_base_ - (clock_samples_ - part.sample) * 1000000 / clock_rate_;
+            }
+        }
+        first_unresolved_ = part_starts_.size();
         clock_samples_ = 0;
         anchors_.pop_front();
     }
     std::optional<Time> start = clock_base_;
     if (start && clock_rate_) *start += clock_samples_ * 1000000 / clock_rate_;
     if (clock_rate_ != layout.rate) {
+        first_unresolved_ = part_starts_.size();
         clock_base_ = start;
         clock_samples_ = 0;
         clock_rate_ = layout.rate;
     }
     if (emit && last_layout_ != layout) {
-        out_ = select_part_(layout, start);
+        const size_t index = part_starts_.size();
+        part_starts_.push_back({start, clock_samples_});
+        if (start) first_unresolved_ = part_starts_.size();
+        out_ = select_part_(layout, index);
         last_layout_ = layout;
         if (!layout.channels || !layout.rate)
             warning_("AAC layout is not signalled in a supported frame header; changes within this interval cannot be identified");
     }
     clock_samples_ += samples;
-    if (!samples || !layout.rate) clock_base_.reset();
+    if (!samples || !layout.rate) {
+        clock_base_.reset();
+        first_unresolved_ = part_starts_.size();
+    }
 }
 
 void ElementaryWriter::observe_latm(Bytes sample, uint64_t offset) {
@@ -240,25 +267,32 @@ void ElementaryWriter::observe_latm(Bytes sample, uint64_t offset) {
         }
     }
     if (latm_layout_) audio_frame(*latm_layout_, offset, latm_layout_->frame_samples);
+    else if (format_.framing == Framing::latm_element)
+        forget_audio_clock(); // This element precedes the first usable StreamMuxConfig.
     else if (format_.framing == Framing::loas && suffix_ == ".loas")
         audio_frame({}, offset, 0); // Native passthrough keeps frames preceding the first StreamMuxConfig.
 }
 
-void ElementaryWriter::write(Bytes unit, std::optional<Time> pts) {
-    if (select_part_ && pts) {
+void ElementaryWriter::write(Bytes unit, const PacketTime& time) {
+    if (time.restart_audio_clock || (!time.use_audio_frame_duration && !time.pts)) forget_audio_clock();
+    if (select_part_ && time.pts) {
         // Only the last anchor before the earliest pending header can still be used.
         const auto pending_start = input_end_ - pending_adts_.size() - pending_loas_.size();
         while (anchors_.size() > 1 && anchors_[1].first <= pending_start) anchors_.pop_front();
-        anchors_.emplace_back(input_end_, *pts);
+        anchors_.emplace_back(input_end_, *time.pts);
     }
     input_end_ += unit.size();
     if (adts_ || (select_part_ && format_.suffix == ".aac")) { write_adts(unit); return; }
     switch (format_.framing) {
     case Framing::nal_lengths: write_nals(unit); break;
-    case Framing::latm_element:
+    case Framing::latm_element: {
+        const size_t count = part_starts_.size();
         observe_latm(unit, input_end_ - unit.size());
+        if (count != part_starts_.size()) part_starts_.back().deferred = time.deferred_audio_pts;
         if (out_) write_latm(unit);
+        if (!time.use_audio_frame_duration) forget_audio_clock();
         break;
+    }
     case Framing::loas:
         if (suffix_ == ".aac" || select_part_) convert_loas(unit);
         else put(unit);
@@ -406,9 +440,7 @@ void ElementaryWriter::reset() {
     }
     if (!adts_ && !pending_adts_.empty()) { put(pending_adts_); pending_adts_.clear(); }
     if (suffix_ == ".loas" && !pending_loas_.empty()) put(pending_loas_);
-    anchors_.clear();
-    clock_base_.reset();
-    clock_samples_ = 0;
+    forget_audio_clock();
     latm_layout_.reset();
     pending_loas_.clear();
     loas_synced_ = false;

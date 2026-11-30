@@ -59,6 +59,10 @@ struct Fragments {
     std::optional<bool> fixed_offsets;
     bool seen_start = false;
     PacketTime time;
+    std::optional<uint32_t> audio_mpu;
+    unsigned audio_units = 0;
+    bool audio_from_start = false;
+    std::vector<std::pair<unsigned, std::shared_ptr<std::optional<Time>>>> undated_units;
     void clear() { data.clear(); }
     bool accepts_offset(uint32_t offset) {
         // Some recorders repeat the first offset. Follow one convention for the whole MFU.
@@ -82,12 +86,46 @@ struct TimingInfo {
     std::optional<Time> reference;
     std::optional<uint32_t> start_mpu;
 };
+struct AuSchedule {
+    bool explicit_intervals = false;
+    std::vector<Time> offsets;
+};
 struct Asset {
     StreamInfo info{};
+    uint32_t id_scheme = 0;
+    std::vector<uint8_t> id;
+    bool same_asset(const Asset& other) const {
+        return info.same_component(other.info) && id_scheme == other.id_scheme && id == other.id;
+    }
     TimingInfo timing;
     std::optional<TimingInfo> previous_timing;
     std::map<uint32_t, Time> timestamps;
+    std::map<uint32_t, AuSchedule> audio_schedule;
 };
+
+// ARIB STD-B60, table 7-82 and Description 2. AAC has no frame reordering.
+std::map<uint32_t, AuSchedule> audio_schedule(Reader d) {
+    std::map<uint32_t, AuSchedule> result;
+    const auto flags = d.u8(), type = (flags >> 1) & 3;
+    const auto scale = flags & 1 ? d.u32() : 0;
+    const auto fixed = type == 1 ? d.u16() : 0;
+    if (type == 3) return result;
+    while (!d.bytes.empty()) {
+        const auto mpu = d.u32();
+        d.take(3); // leap indicator and decoding time offset
+        const auto count = d.u8();
+        auto& schedule = result[mpu];
+        schedule.explicit_intervals = type != 0;
+        Time ticks = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            d.u16(); // DTS to PTS
+            const bool known = scale && schedule.explicit_intervals;
+            schedule.offsets.push_back(i == 0 ? 0 : (known ? ticks * 1000000 / scale : -1));
+            ticks += type == 2 ? d.u16() : fixed;
+        }
+    }
+    return result;
+}
 struct Flow {
     std::optional<Time> first, clock;
     uint64_t first_offset = 0, last_offset = 0;
@@ -121,6 +159,7 @@ private:
     void message(uint32_t flow_id, Bytes b);
     void mpt(uint32_t flow_id, Bytes b);
     void mpu(Flow& flow, uint16_t pid, Bytes b, uint32_t sequence, PacketTime time);
+    void audio_unit(uint16_t pid, Fragments& unit, Bytes data);
     void caption(uint16_t pid, uint32_t sequence, Bytes b, PacketTime time);
     void discard_fragments();
 };
@@ -349,7 +388,8 @@ void Parser::mmtp(uint32_t flow_id, Bytes b, uint64_t offset) {
             if (asset == assets_.end() || !media_->selected(pid)) return;
         } else if (options_.pid ? pid != *options_.pid : asset == assets_.end() || asset->second.info.asset_type != "stpp") return;
         if (scrambled) {
-            flow.captions[pid].clear();
+            flow.captions.erase(pid);
+            flow.last_sequence.erase(pid);
             if (media_ && media_->reset) media_->reset(pid);
             warning_(std::string(media_ ? "Scrambled MMTS payload" : "Scrambled MMTS subtitle") +
                      " skipped on packet ID " + std::to_string(pid));
@@ -357,7 +397,13 @@ void Parser::mmtp(uint32_t flow_id, Bytes b, uint64_t offset) {
         }
         PacketTime time;
         time.offset = offset; time.pts = clock; time.origin = result_.origin;
-        mpu(flow, pid, r.bytes, sequence, time);
+        try {
+            mpu(flow, pid, r.bytes, sequence, time);
+        } catch (const Invalid&) {
+            flow.captions.erase(pid);
+            if (media_ && media_->reset) media_->reset(pid);
+            throw;
+        }
     }
 }
 
@@ -409,8 +455,10 @@ void Parser::mpt(uint32_t flow_id, Bytes b) {
     auto epoch = ntp_epoch_;
     for (unsigned i = 0; i < count; ++i) {
         if (r.u8() != 0) throw Unsupported("Unsupported MMT asset identifier");
-        r.take(4); r.sized8(); const auto type = r.take(4);
-        Asset asset; asset.info.asset_type.assign(reinterpret_cast<const char*>(type.data()), 4);
+        Asset asset; asset.id_scheme = r.u32();
+        const auto id = r.sized8(); asset.id.assign(id.begin(), id.end());
+        const auto type = r.take(4);
+        asset.info.asset_type.assign(reinterpret_cast<const char*>(type.data()), 4);
         if (r.u8() & 1) throw Unsupported("MMT asset clock relation is not supported");
         const auto locations = r.u8(); std::vector<uint16_t> pids;
         for (unsigned j = 0; j < locations; ++j) {
@@ -434,6 +482,9 @@ void Parser::mpt(uint32_t flow_id, Bytes b) {
                     asset.timestamps[mpu] = stamp;
                     if (!epoch && !pids.empty()) epoch = ntp_near(clock, stamp, short_ntp_period) - clock;
                 }
+            } else if (tag == 0x8026 && media_ && media_->timed_unit && asset.info.asset_type == "mp4a") {
+                try { asset.audio_schedule.merge(audio_schedule(d)); }
+                catch (const Invalid&) { warning_("Ignoring truncated MMTS AAC timing descriptor"); }
             } else if (tag == 0x8011) asset.info.component_tag = d.u16();
             else if (tag == 0x8020) {
                 asset.info.data_component = d.u16();
@@ -447,14 +498,22 @@ void Parser::mpt(uint32_t flow_id, Bytes b) {
         }
         for (auto pid : pids) {
             auto entry = asset; entry.info.pid = pid;
-            if (const auto old = assets_.find(pid); old != assets_.end()) {
+            if (const auto old = assets_.find(pid); old != assets_.end() && entry.same_asset(old->second)) {
                 // A programme's next reference may be announced before its first MPU.
                 if (entry.timing.start_mpu) {
                     entry.previous_timing = entry.timing.start_mpu == old->second.timing.start_mpu ?
                         old->second.previous_timing : std::optional<TimingInfo>(old->second.timing);
                 }
-                for (const auto& timestamp : old->second.timestamps) entry.timestamps.insert(timestamp);
-                while (entry.timestamps.size() > 64) entry.timestamps.erase(entry.timestamps.begin());
+                // Keep this announcement even when the MPU sequence wraps through zero.
+                auto remember = [](auto& current, const auto& previous) {
+                    auto it = current.empty() ? previous.end() : previous.lower_bound(current.begin()->first);
+                    for (size_t n = 0; n < previous.size() && current.size() < 64; ++n) {
+                        if (it == previous.begin()) it = previous.end();
+                        current.insert(*--it);
+                    }
+                };
+                remember(entry.timestamps, old->second.timestamps);
+                remember(entry.audio_schedule, old->second.audio_schedule);
             }
             const auto [it, inserted] = assets.emplace(pid, std::move(entry));
             if (media_ && inserted) declared.push_back(it->second.info);
@@ -467,7 +526,7 @@ void Parser::mpt(uint32_t flow_id, Bytes b) {
         auto& flow = flows_[flow_id];
         for (const auto& [pid, old] : assets_) {
             const auto it = assets.find(pid);
-            if (it == assets.end() || !it->second.info.same_component(old.info)) {
+            if (it == assets.end() || !it->second.same_asset(old)) {
                 if (media_->reset) media_->reset(pid);
                 flow.captions.erase(pid);
                 flow.last_sequence.erase(pid);
@@ -488,7 +547,7 @@ void Parser::mpu(Flow& flow, uint16_t pid, Bytes b, uint32_t sequence, PacketTim
     auto previous = flow.last_sequence.find(pid);
     if (!options_.check && previous != flow.last_sequence.end() && previous->second == sequence) return;
     if (media_ && previous != flow.last_sequence.end() && sequence != previous->second + 1) {
-        flow.captions[pid].clear();
+        flow.captions.erase(pid);
         if (media_->reset) media_->reset(pid);
         warning_("MMTP sequence gap on packet ID " + std::to_string(pid) + " at byte " + std::to_string(time.offset));
     }
@@ -498,10 +557,18 @@ void Parser::mpu(Flow& flow, uint16_t pid, Bytes b, uint32_t sequence, PacketTim
     if ((flags >> 4) != 2 || !(flags & 8)) return;
     const auto part = (flags >> 1) & 3;
     auto& unit = flow.captions[pid];
+    auto break_audio = [&] {
+        if (unit.audio_mpu) {
+            unit.audio_mpu.reset();
+            unit.undated_units.clear();
+            if (media_->reset) media_->reset(pid);
+        }
+    };
     auto data_unit = [&](Bytes bytes) {
         Reader d{bytes}; const auto movie = d.u32(), sample = d.u32(), offset = d.u32(); d.take(2);
         // A recording can start in the middle of a large video MFU.
         if ((media_ || options_.check) && part >= 2 && unit.data.empty()) {
+            break_audio();
             if (options_.check && unit.seen_start) {
                 options_.check->event("MMT_ORPHAN_FRAGMENT", time.offset, pid);
                 unit.seen_start = false;
@@ -510,6 +577,7 @@ void Parser::mpu(Flow& flow, uint16_t pid, Bytes b, uint32_t sequence, PacketTim
         }
         if (part < 2) {
             unit.seen_start = true;
+            if (!unit.data.empty()) break_audio();
             if (!unit.data.empty() && options_.check)
                 options_.check->event("MMT_FRAGMENT_INCOMPLETE", time.offset, pid);
             else if (!unit.data.empty())
@@ -520,6 +588,7 @@ void Parser::mpu(Flow& flow, uint16_t pid, Bytes b, uint32_t sequence, PacketTim
         } else if (mpu_sequence != unit.mpu || movie != unit.movie || sample != unit.sample ||
                    !unit.accepts_offset(offset)) {
             unit.clear();
+            break_audio();
             if (options_.check) options_.check->event("MMT_FRAGMENT_MISMATCH", time.offset, pid);
             else warning_(media_ ? "Mismatched MMTS MFU fragments discarded" :
                                   "Mismatched MMTS subtitle fragments discarded"); return;
@@ -528,7 +597,9 @@ void Parser::mpu(Flow& flow, uint16_t pid, Bytes b, uint32_t sequence, PacketTim
         if (unit.append(d.bytes, part, sequence)) {
             auto data = std::move(unit.data); unit.clear();
             if (options_.check) return;
-            if (media_) media_->unit(pid, data);
+            if (media_ && media_->timed_unit && assets_.at(pid).info.asset_type == "mp4a")
+                audio_unit(pid, unit, data);
+            else if (media_) media_->unit(pid, data);
             else caption(pid, mpu_sequence, data, unit.time);
         } else if (part >= 2 && was_pending && unit.data.empty()) warning_("Missing MMTS subtitle fragment; unit discarded");
     };
@@ -538,6 +609,60 @@ void Parser::mpu(Flow& flow, uint16_t pid, Bytes b, uint32_t sequence, PacketTim
             while (!r.bytes.empty()) data_unit(r.sized16());
         } else data_unit(r.bytes);
     } catch (const Invalid&) { unit.clear(); throw; }
+}
+
+void Parser::audio_unit(uint16_t pid, Fragments& unit, Bytes data) {
+    auto time = unit.time;
+    const auto clock = *time.pts;
+    time.pts.reset(); // The MMTP delivery time only selects an NTP wrap cycle.
+    const auto& asset = assets_.at(pid);
+    auto locate_tail = [&] {
+        if (unit.undated_units.empty()) return;
+        const auto table = asset.audio_schedule.find(*unit.audio_mpu);
+        const auto stamp = asset.timestamps.find(*unit.audio_mpu);
+        if (table == asset.audio_schedule.end() || stamp == asset.timestamps.end()) return;
+        const auto& offsets = table->second.offsets;
+        if (unit.audio_units > offsets.size()) return;
+        const auto skipped = offsets.size() - unit.audio_units;
+        const auto base = ntp_near(stamp->second - *ntp_epoch_, clock, long_ntp_period);
+        for (const auto& [i, pts] : unit.undated_units)
+            if (offsets[skipped + i] >= 0) *pts = base + offsets[skipped + i];
+    };
+    if (unit.audio_mpu != unit.mpu) {
+        unit.audio_from_start = unit.audio_mpu && unit.mpu == *unit.audio_mpu + 1;
+        if (unit.audio_from_start) locate_tail();
+        time.restart_audio_clock = unit.audio_mpu && !unit.audio_from_start;
+        unit.undated_units.clear();
+        unit.audio_mpu = unit.mpu;
+        unit.audio_units = 0;
+    }
+    const auto index = unit.audio_units++;
+    const auto schedule = asset.audio_schedule.find(unit.mpu);
+    const auto stamp = asset.timestamps.find(unit.mpu);
+    // Broadcast recordings can set sample_number to zero on every AU. An observed
+    // boundary or receipt of all declared AUs establishes the ordinal.
+    if (schedule != asset.audio_schedule.end()) {
+        time.use_audio_frame_duration = !schedule->second.explicit_intervals;
+        const auto count = schedule->second.offsets.size();
+        if (!unit.audio_from_start && unit.audio_units == count) {
+            locate_tail();
+            unit.undated_units.clear();
+            unit.audio_from_start = true;
+        } else if (!unit.audio_from_start && unit.audio_units < count && ntp_epoch_ && stamp != asset.timestamps.end()) {
+            // At most one descriptor's AU count (eight bits). Payload is delivered immediately.
+            auto pts = std::make_shared<std::optional<Time>>();
+            unit.undated_units.emplace_back(index, pts);
+            time.deferred_audio_pts = std::move(pts);
+        }
+    }
+    if (unit.audio_from_start && ntp_epoch_ && stamp != asset.timestamps.end()) {
+        Time offset = index == 0 ? 0 : -1;
+        if (schedule != asset.audio_schedule.end() && index < schedule->second.offsets.size())
+            offset = schedule->second.offsets[index];
+        if (offset >= 0)
+            time.pts = ntp_near(stamp->second - *ntp_epoch_, clock, long_ntp_period) + offset;
+    }
+    media_->timed_unit(pid, data, time);
 }
 
 void Parser::caption(uint16_t pid, uint32_t sequence, Bytes b, PacketTime time) {

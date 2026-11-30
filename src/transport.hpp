@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <set>
@@ -25,6 +26,10 @@ struct PacketTime {
     std::optional<Time> av, pcr_origin, ats_origin;
     std::optional<uint64_t> raw_pts90 = {}; // Original 33-bit PES timestamp for disc edit points.
     std::optional<uint64_t> raw_dts90 = {};
+    bool use_audio_frame_duration = true; // False when an MMT descriptor supplies the AU intervals.
+    bool restart_audio_clock = false;
+    // The AU's ordinal in a cut MPU may only be identifiable at the next MPU boundary.
+    std::shared_ptr<const std::optional<Time>> deferred_audio_pts = {};
 };
 
 struct CaptionPacket {
