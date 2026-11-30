@@ -15,6 +15,44 @@ std::optional<AdtsHeader> adts_header(Bytes b) {
                       1024u * (1 + (b[6] & 3)), unsigned(b[2] >> 6) + 1};
 }
 
+uint64_t join_adts(const InputFiles& files, std::ostream& out) {
+    InputReader input(files);
+    std::array<uint8_t, 8191> frame; // The ADTS frame length occupies 13 bits.
+    std::optional<AdtsHeader> config;
+    bool mpeg2 = false;
+    uint64_t offset = 0;
+    auto fail = [&](std::string message) {
+        return std::runtime_error(message + " at byte " + std::to_string(offset) + files.location(offset));
+    };
+    for (;;) {
+        const auto got = input.read(std::span(frame).first(7));
+        if (!got && config) break;
+        const auto header = adts_header(Bytes(frame).first(got));
+        if (!header) {
+            if (!config) throw fail("Unsupported raw input (expected ADTS AAC). Supported output extension: .aac");
+            throw fail(got < 7 ? "Truncated ADTS header" : "Invalid ADTS header");
+        }
+        const bool frame_mpeg2 = (frame[1] & 8) != 0;
+        if (!header->channels || header->samples != 1024 || (frame_mpeg2 && header->profile == 4))
+            throw fail("Unsupported ADTS configuration (requires explicit channels, one raw data block and a valid profile)");
+        if (config && (config->profile != header->profile || config->rate != header->rate ||
+                       config->channels != header->channels || mpeg2 != frame_mpeg2)) {
+            auto describe = [](const AdtsHeader& h, bool is_mpeg2) {
+                return std::string(is_mpeg2 ? "MPEG-2" : "MPEG-4") + " profile " + std::to_string(h.profile) +
+                    ", " + std::to_string(h.rate) + " Hz, channel config " + std::to_string(h.channels);
+            };
+            throw fail("Incompatible ADTS configuration: " + describe(*config, mpeg2) + " -> " + describe(*header, frame_mpeg2));
+        }
+        if (!config) { config = header; mpeg2 = frame_mpeg2; }
+        auto body = std::span(frame).subspan(7, header->length - 7);
+        if (input.read(body) != body.size()) throw fail("Truncated ADTS frame");
+        out.write(reinterpret_cast<const char*>(frame.data()), header->length);
+        if (!out) throw std::runtime_error("Failed to write joined AAC output");
+        offset += header->length;
+    }
+    return offset;
+}
+
 std::string stream_properties(const StreamInfo& info, Bytes data) {
     if (info.type == 0x0f) {
         if (auto a = adts_header(data)) {

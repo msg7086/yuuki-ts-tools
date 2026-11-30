@@ -17,10 +17,13 @@ namespace {
 constexpr auto help = R"help(tst - list or extract tracks from transport streams and Blu-ray playlists
 
 Usage: tst [--service NUMBER] INPUT [TITLE] [--check] [--list | --demux | SELECTOR OUTPUT ...]
+       tst ADTS_PART+ADTS_PART[+...] OUTPUT.aac
+
   tst recording.ts
   tst recording.ts v: video.m2v a2: commentary.aac
   tst "part1.ts+part2.ts" v: video.m2v a: audio.aac
   tst "part+1.ts" + "part+2.ts" --check
+  tst "part1.aac+part2.aac" joined.aac
   tst recording.mmts v1:video.hevc a:audio.loas
   tst Movie/BDMV
   tst Movie/BDMV "1)"
@@ -218,6 +221,12 @@ fs::path delay_filename(const fs::path& path, int64_t ms) {
 struct Planned { const Track* track; fs::path path; std::string ext; };
 using Outputs = std::vector<std::unique_ptr<Output>>;
 
+std::string output_extension(const fs::path& path) {
+    auto ext = utf8(path.extension());
+    for (char& c : ext) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    return ext;
+}
+
 std::vector<Planned> plan_outputs(const InputFiles& input, const std::vector<Track>& tracks,
                      std::vector<Request> requests, bool automatic, bool in_current_dir = false) {
     std::vector<Planned> outputs;
@@ -240,8 +249,7 @@ std::vector<Planned> plan_outputs(const InputFiles& input, const std::vector<Tra
             return r.kind ? t.format.kind == r.kind && t.by_type == r.index : t.absolute == r.index;
         });
         if (it == tracks.end()) throw std::runtime_error("No matching track for output: " + utf8(r.path));
-        auto ext = utf8(r.path.extension());
-        for (char& c : ext) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+        auto ext = output_extension(r.path);
         if (auto error = conversion_error(it->format, ext); !error.empty()) throw std::runtime_error(error);
         if (input.contains(r.path) || fs::is_directory(r.path))
             throw std::runtime_error("Invalid output destination: " + utf8(r.path));
@@ -377,6 +385,20 @@ std::vector<fs::path> input_parts(const std::vector<std::string>& args, size_t& 
     return parts;
 }
 
+bool is_raw_destination(const InputFiles& files, const std::string& arg) {
+    const auto colon = arg.find(':');
+    if (colon == arg.npos) return true;
+    try { parse_request(arg.substr(0, colon), {}); }
+    catch (const std::runtime_error&) { return true; }
+    // On Windows, a:name can be either a drive-relative path or a compact audio selector.
+    if (path_from_utf8(arg).has_root_name()) {
+        InputReader input(files);
+        std::array<uint8_t, 7> bytes;
+        return adts_header(Bytes(bytes).first(input.read(bytes))).has_value();
+    }
+    return false;
+}
+
 int run(const std::vector<std::string>& args) {
     TransportOptions options;
     bool flags = true, automatic = false, list = false, check = false;
@@ -438,6 +460,22 @@ int run(const std::vector<std::string>& args) {
         first_selector = 2;
     }
     const InputFiles files(std::move(members));
+    if (files.joined() && positional.size() == first_selector + 1 && is_raw_destination(files, positional.back())) {
+        if (automatic || list || check || analyze || keep || video || audio || options.service)
+            throw std::runtime_error("Raw AAC join takes input parts and an output path without track or transport options");
+        const auto path = path_from_utf8(positional.back());
+        const auto ext = output_extension(path);
+        if (ext != ".aac")
+            throw std::runtime_error("Unsupported raw join output extension: " +
+                (ext.empty() ? "(none)" : ext) + ". Supported extensions: .aac");
+        if (files.contains(path) || fs::is_directory(path))
+            throw std::runtime_error("Invalid output destination: " + utf8(path));
+        OutputFile output(path);
+        const auto bytes = join_adts(files, output.stream);
+        output.commit();
+        std::cout << utf8(path) << " (" << bytes << " bytes)\n";
+        return 0;
+    }
     std::vector<Request> requests;
     for (size_t i = first_selector; i < positional.size(); ++i) {
         const auto& arg = positional[i];
