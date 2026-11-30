@@ -70,11 +70,16 @@ struct ElementaryConsumer {
     std::function<void(uint16_t, Bytes, const PacketTime&)> timed_unit = {};
 };
 
+struct ReadLimits {
+    uint64_t bytes = UINT64_MAX;
+    std::function<bool()> stop = {}; // Checked between input blocks, after their packets are processed.
+};
+
 class Demuxer {
 public:
     Demuxer(TransportOptions options, Warning warning,
             std::function<void(const CaptionPacket&)> on_caption, ElementaryConsumer* media = nullptr);
-    void read(const InputFiles& files, uint64_t probe_limit = UINT64_MAX);
+    void read(const InputFiles& files, const ReadLimits& limits = {});
     [[nodiscard]] const std::vector<StreamInfo>& streams() const { return streams_; }
     [[nodiscard]] std::optional<uint16_t> service() const { return service_; }
     [[nodiscard]] std::optional<Time> end_time() const { return end_time_; }

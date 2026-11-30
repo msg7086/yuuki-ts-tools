@@ -26,6 +26,7 @@ class InputReader {
 public:
     explicit InputReader(const InputFiles& files) : files_(files) {}
     size_t read(std::span<uint8_t> dest);
+    bool eof() const { return part_ == files_.paths_.size(); }
 private:
     const InputFiles& files_;
     std::ifstream file_;

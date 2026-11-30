@@ -106,7 +106,7 @@ Demuxer::Demuxer(TransportOptions options, Warning warning,
     if (options_.pid && *options_.pid < kinds_.size()) kinds_[*options_.pid] = Kind::caption;
 }
 
-void Demuxer::read(const InputFiles& files, uint64_t probe_limit) {
+void Demuxer::read(const InputFiles& files, const ReadLimits& limits) {
     InputReader input(files);
     joined_ = files.joined();
     constexpr size_t block_size = 1024 * 1024;
@@ -115,8 +115,10 @@ void Demuxer::read(const InputFiles& files, uint64_t probe_limit) {
     uint64_t base = 0;
     bool eof = false, lost_sync = false;
     while (!eof) {
-        const size_t count = input.read({buffer.data() + remaining, block_size});
-        eof = count < block_size;
+        if (bytes_read_ >= limits.bytes || (bytes_read_ && limits.stop && limits.stop())) return;
+        const auto request = static_cast<size_t>(std::min<uint64_t>(block_size, limits.bytes - bytes_read_));
+        const size_t count = input.read({buffer.data() + remaining, request});
+        eof = input.eof();
         bytes_read_ += count;
         const size_t size = remaining + count;
         size_t pos = 0;
@@ -125,7 +127,7 @@ void Demuxer::read(const InputFiles& files, uint64_t probe_limit) {
             if (options_.packet_size == -1 || (options_.packet_size == 0 && probe_mmts(initial))) {
                 if (joined_) throw std::runtime_error("Joined transport input supports TS and M2TS only");
                 packet_size_ = -1;
-                auto result = read_mmts(input, initial, options_, warning_, on_caption_, media_);
+                auto result = read_mmts(input, initial, options_, warning_, on_caption_, media_, limits);
                 streams_ = std::move(result.streams); service_ = result.service;
                 services_ = std::move(result.services);
                 origin_ = result.origin; end_time_ = result.end;
@@ -156,7 +158,6 @@ void Demuxer::read(const InputFiles& files, uint64_t probe_limit) {
         const size_t stride = static_cast<size_t>(packet_size_);
         const size_t prefix = stride == 192 ? 4 : 0;
         while (pos + stride <= size) {
-            if (base + pos >= probe_limit) return;
             if (buffer[pos + prefix] != 0x47 || lost_sync) {
                 const Bytes ahead(buffer.data() + pos, size - pos);
                 if (joined_ && sync_run(ahead, stride == 188 ? 192 : 188, 5))

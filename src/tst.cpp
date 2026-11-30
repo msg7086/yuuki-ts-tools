@@ -1,5 +1,6 @@
 #include "cli_io.hpp"
 #include "bdmv.hpp"
+#include "catalog.hpp"
 #include "check.hpp"
 #include "elementary.hpp"
 #include "delay.hpp"
@@ -16,7 +17,7 @@ using namespace ts_tools;
 namespace {
 constexpr auto help = R"help(tst - list or extract tracks from transport streams and Blu-ray playlists
 
-Usage: tst [--service NUMBER] INPUT [TITLE] [--check] [--list | --demux | SELECTOR OUTPUT ...]
+Usage: tst [--service NUMBER] INPUT [TITLE] [--check] [--list | --scan | --demux | SELECTOR OUTPUT ...]
        tst ADTS_PART+ADTS_PART[+...] OUTPUT.aac
 
   tst recording.ts
@@ -33,6 +34,8 @@ Usage: tst [--service NUMBER] INPUT [TITLE] [--check] [--list | --demux | SELECT
 Selectors: 1:, 2:, ... in listing order, or v:, a:, s: and v2:, a2:, s2:, ...
 The output extension selects the elementary stream format. List tracks to see
 available extensions. MPEG-2/HEVC + ADTS AAC uses delay compensation.
+--list (default) probes up to 16 MiB or 1 second of a recording, whichever comes first.
+--scan reads the whole recording to list late tracks and AAC configuration changes.
 --demux extracts the first video and all supported audio and subtitle tracks.
 --check scans all TS/M2TS PIDs or MMTS packet IDs, including full-clip Blu-ray titles.
 --analyze-delay reports AAC timing without extracting files.
@@ -58,18 +61,6 @@ Request parse_request(std::string selector, fs::path path) {
     return {kind, index, std::move(path)};
 }
 
-struct Track {
-    StreamInfo info;
-    Format format;
-    unsigned absolute, by_type;
-    std::string properties = {};
-};
-bool same_track(const StreamInfo& a, const StreamInfo& b) {
-    if (a.type != b.type || a.asset_type != b.asset_type || a.data_component != b.data_component ||
-        a.component_tag != b.component_tag) return false;
-    // A TS component tag can follow its stream to a new PID after a PMT change.
-    return a.pid == b.pid || (a.asset_type.empty() && a.component_tag >= 0);
-}
 struct OutputPart {
     uint64_t begin = 0;
     std::optional<AacLayout> layout;
@@ -89,9 +80,8 @@ struct Output {
     Output(fs::path dest, const Track& t, std::string ext, Warning warn, bool split = false)
         : path(std::move(dest)), info(t.info), file(path),
           writer(t.format, std::move(ext), file.stream, std::move(warn)) {
-        if (split && (t.format.suffix == ".aac" || t.format.framing == Framing::loas ||
-                      t.format.framing == Framing::latm_element)) {
-            writer.split_audio([this](const AacLayout& layout, std::optional<Time> pts) -> std::ostream& {
+        if (split && t.format.is_aac()) {
+            writer.split_audio([this](const AacLayout& layout, std::optional<Time> pts) -> std::ostream* {
                 if (parts.back().layout && parts.back().begin < writer.bytes_written()) {
                     stage(parts.back()).seal();
                     auto& part = parts.emplace_back();
@@ -102,7 +92,7 @@ struct Output {
                 part.layout = layout;
                 part.pts = pts;
                 part.clock_segment = clock_segment;
-                return stage(part).stream;
+                return &stage(part).stream;
             });
         }
     }
@@ -110,60 +100,7 @@ struct Output {
     fs::path part_path(size_t index) const;
 };
 
-struct Catalog {
-    std::vector<Track> tracks;
-    std::string_view format;
-    uint16_t service;
-    std::vector<StreamInfo> initial_ts_av;
-    std::set<uint16_t> services;
-};
-
-Catalog scan_catalog(const InputFiles& input, const TransportOptions& options, const Warning& warn) {
-    std::vector<Track> tracks;
-    std::map<uint16_t, size_t> probing;
-    ElementaryConsumer inventory{
-        [&](const std::vector<StreamInfo>& streams) {
-            probing.clear();
-            for (const auto& info : streams) {
-                auto it = std::find_if(tracks.begin(), tracks.end(), [&](const Track& t) { return same_track(t.info, info); });
-                if (it == tracks.end()) {
-                    tracks.push_back({info, identify(info), 0, 0});
-                    it = std::prev(tracks.end());
-                }
-                if (it->info.language.empty()) it->info.language = info.language;
-                if (info.asset_type.empty() && ((info.type == 6 && it->format.kind == '?') ||
-                    ((info.type == 2 || info.type == 15) && it->properties.empty())))
-                    probing.emplace(info.pid, size_t(it - tracks.begin()));
-            }
-        },
-        [&](uint16_t pid) { return probing.contains(pid); },
-        [&](uint16_t pid, Bytes bytes) {
-            auto& track = tracks[probing.at(pid)];
-            if (track.format.kind != '?') {
-                track.properties = stream_properties(track.info, bytes);
-                if (!track.properties.empty()) probing.erase(pid);
-            } else if (is_b24(bytes)) track.format = {'s', "ARIB B24", ".b24"};
-            else if (find_ttml(bytes, true)) track.format = {'s', "TTML PES payload", ".bin"};
-            if (track.format.kind == 's') probing.erase(pid);
-        }};
-    // The subtitle asset sometimes first appears several MPT versions into a real recording.
-    // Discover across the recording so listing and extraction resolve exactly the same selectors.
-    Demuxer reader(options, warn, {}, &inventory);
-    reader.read(input);
-    if (tracks.empty()) throw std::runtime_error("No matching program or tracks found");
-    if (reader.packet_size() < 0)
-        std::sort(tracks.begin(), tracks.end(), [](const Track& a, const Track& b) { return a.info.pid < b.info.pid; });
-    std::map<char, unsigned> counts;
-    unsigned count = 0;
-    for (auto& t : tracks) {
-        t.absolute = ++count;
-        t.by_type = ++counts[t.format.kind];
-    }
-    const char* name = reader.packet_size() < 0 ? "MMTS" : reader.packet_size() == 192 ? "M2TS" : "TS";
-    return {std::move(tracks), name, reader.service().value(), reader.initial_ts_av(), reader.services()};
-}
-
-void list_tracks(const std::vector<Track>& tracks) {
+void list_tracks(const std::vector<Track>& tracks, bool show_parts = false, bool quick = false) {
     for (const auto& t : tracks) {
         std::cout << t.absolute << ": ";
         if (t.format.kind == 'c') {
@@ -171,14 +108,16 @@ void list_tracks(const std::vector<Track>& tracks) {
             continue;
         }
         if (t.format.kind != '?') std::cout << t.format.kind << t.by_type << ": ";
-        std::cout << t.format.name << (t.info.asset_type.empty() ? " PID 0x" : " packet ID 0x")
-                  << std::hex << t.info.pid;
+        const bool unidentified = quick && t.info.type == 6 && t.format.kind == '?' && t.info.asset_type.empty();
+        std::cout << (unidentified ? "unidentified private stream" : t.format.name);
+        std::cout << (t.info.asset_type.empty() ? " PID 0x" : " packet ID 0x") << std::hex << t.info.pid;
         if (t.info.asset_type.empty()) std::cout << " type 0x" << unsigned(t.info.type);
         else std::cout << " asset " << t.info.asset_type;
         std::cout << std::dec;
         for (auto ext : suffixes(t.format)) std::cout << ' ' << ext;
         if (!t.info.language.empty()) std::cout << " " << t.info.language;
         if (!t.properties.empty()) std::cout << " (" << t.properties << ")";
+        if (show_parts && t.audio_parts) std::cout << " [" << t.audio_parts << (t.audio_parts == 1 ? " AAC part]" : " AAC parts]");
         std::cout << '\n';
     }
 }
@@ -486,7 +425,7 @@ bool is_raw_destination(const InputFiles& files, const std::string& arg) {
 
 int run(const std::vector<std::string>& args) {
     TransportOptions options;
-    bool flags = true, automatic = false, list = false, check = false;
+    bool flags = true, automatic = false, list = false, scan = false, check = false;
     bool analyze = false, keep = false, split = true;
     std::optional<unsigned> video, audio;
     std::vector<std::string> positional;
@@ -496,6 +435,7 @@ int run(const std::vector<std::string>& args) {
         else if (arg == "--") flags = false;
         else if (arg == "-h" || arg == "--help") { std::cout << help; return 0; }
         else if (arg == "--list") list = true;
+        else if (arg == "--scan") scan = true;
         else if (arg == "--check") check = true;
         else if (arg == "--analyze-delay") analyze = true;
         else if (arg == "--keep-delay") keep = true;
@@ -519,6 +459,8 @@ int run(const std::vector<std::string>& args) {
     auto& input = members.front();
     const bool disc = members.size() == 1 && fs::is_directory(input);
     const bool playlist = members.size() == 1 && (disc || is_mpls(input));
+    if (scan && (playlist || list || automatic || analyze))
+        throw std::runtime_error("--scan is a full recording listing; use it with TS, M2TS or MMTS input");
     if (playlist && (options.service || analyze || keep || video || audio))
         throw std::runtime_error("Service and delay options require a transport stream file");
     if (disc) {
@@ -547,7 +489,7 @@ int run(const std::vector<std::string>& args) {
     }
     const InputFiles files(std::move(members));
     if (files.joined() && positional.size() == first_selector + 1 && is_raw_destination(files, positional.back())) {
-        if (automatic || list || check || analyze || keep || !split || video || audio || options.service)
+        if (automatic || list || scan || check || analyze || keep || !split || video || audio || options.service)
             throw std::runtime_error("Raw AAC join takes input parts and an output path without track or transport options");
         const auto path = path_from_utf8(positional.back());
         const auto ext = output_extension(path);
@@ -574,8 +516,8 @@ int run(const std::vector<std::string>& args) {
         }
         requests.push_back(parse_request(arg.substr(0, colon), path_from_utf8(path)));
     }
-    if ((automatic && list) || (!requests.empty() && (automatic || list)))
-        throw std::runtime_error("Choose one of --list, --demux, or explicit outputs");
+    if ((automatic && list) || (!requests.empty() && (automatic || list || scan)))
+        throw std::runtime_error("Choose one of --list, --scan, --demux, or explicit outputs");
 
     unsigned warnings = 0;
     Warning warn = [&](const std::string& message) {
@@ -598,9 +540,10 @@ int run(const std::vector<std::string>& args) {
         Demuxer reader(checking, warn, {});
         reader.read(files);
         damaged = report.summary(std::cout);
-        if (!extracting && !list && !analyze) return damaged ? 2 : 0;
+        if (!extracting && !list && !scan && !analyze) return damaged ? 2 : 0;
     }
-    const Catalog catalog = scan_catalog(files, options, extracting ? Warning([](const std::string&) {}) : warn);
+    const auto mode = extracting || analyze ? CatalogMode::inventory : scan ? CatalogMode::scan : CatalogMode::quick;
+    const Catalog catalog = scan_catalog(files, options, mode, extracting ? Warning([](const std::string&) {}) : warn);
     std::cout << catalog.format << " service " << catalog.service << '\n';
     options.initial_ts_av = catalog.initial_ts_av;
     if (analyze) {
@@ -616,7 +559,8 @@ int run(const std::vector<std::string>& args) {
             for (auto service : catalog.services) std::cout << ' ' << service;
             std::cout << '\n';
         }
-        list_tracks(catalog.tracks);
+        list_tracks(catalog.tracks, scan, !scan);
+        if (!scan) std::cout << "Quick probe: " << catalog.bytes_read << " bytes read. Use --scan for the whole recording.\n";
         if (warnings) std::cerr << warnings << " reader warning(s)\n";
         return damaged ? 2 : 0;
     }

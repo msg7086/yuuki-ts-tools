@@ -11,6 +11,7 @@ struct Format {
     char kind;
     std::string_view name, suffix;
     Framing framing = Framing::pes;
+    bool is_aac() const { return suffix == ".aac" || framing == Framing::loas || framing == Framing::latm_element; }
 };
 Format identify(const StreamInfo& info);
 struct AdtsHeader {
@@ -28,11 +29,13 @@ struct AacLayout {
     bool mpeg2 = false;
     bool operator==(const AacLayout&) const = default;
 };
-using AudioPart = std::function<std::ostream&(const AacLayout&, std::optional<Time>)>;
+// Return the stream for this configuration, or nullptr to inspect without writing.
+using AudioPart = std::function<std::ostream*(const AacLayout&, std::optional<Time>)>;
 
 class ElementaryWriter {
 public:
     ElementaryWriter(Format format, std::string suffix, std::ostream& out, Warning warning);
+    ElementaryWriter(Format format, AudioPart observe, Warning warning);
     void write(Bytes unit, std::optional<Time> pts = {});
     void split_audio(AudioPart select_part) { select_part_ = std::move(select_part); }
     void write_bd_pgs(Bytes unit, const PacketTime& time, int64_t clip_midpoint, int64_t title_origin);

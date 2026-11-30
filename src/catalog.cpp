@@ -1,0 +1,151 @@
+#include "catalog.hpp"
+#include <algorithm>
+#include <chrono>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+
+namespace ts_tools {
+bool same_track(const StreamInfo& a, const StreamInfo& b) {
+    if (a.type != b.type || a.asset_type != b.asset_type || a.data_component != b.data_component ||
+        a.component_tag != b.component_tag) return false;
+    // A TS component tag can follow its stream to a new PID after a PMT change.
+    return a.pid == b.pid || (a.asset_type.empty() && a.component_tag >= 0);
+}
+
+namespace {
+std::string aac_properties(const AacLayout& a) {
+    if (!a.rate) return "AAC configuration unknown";
+    const char* layout = a.channels == 0 ? "layout unknown" : a.channels == 1 ? "mono" : a.channels == 2 ? "stereo" :
+                         a.channels == 6 ? "5.1" : a.channels == 13 ? "22.2" : nullptr;
+    std::string result = std::to_string(a.rate) + " Hz, ";
+    if (layout) result += std::string(layout) + ", ";
+    result += "channel config " + std::to_string(a.channels) + (a.mpeg2 ? ", MPEG-2" : ", MPEG-4") +
+              " AAC profile " + std::to_string(a.profile);
+    if (a.frame_samples != 1024) result += ", " + std::to_string(a.frame_samples) + " samples/frame";
+    return result;
+}
+
+struct TrackProbe {
+    CatalogMode mode;
+    const Warning& warn;
+    std::vector<Track> tracks;
+    std::map<char, unsigned> counts;
+    std::map<uint16_t, size_t> probing;
+    std::map<size_t, std::unique_ptr<ElementaryWriter>> audio;
+
+    TrackProbe(CatalogMode mode, const Warning& warn) : mode(mode), warn(warn) {}
+
+    void configure_audio(size_t index) {
+        if (audio.contains(index)) return;
+        audio[index] = std::make_unique<ElementaryWriter>(tracks[index].format,
+            [this, index](const AacLayout& layout, std::optional<Time> pts) -> std::ostream* {
+                auto& t = tracks[index];
+                const auto description = aac_properties(layout);
+                if (t.properties.empty() && layout.rate) t.properties = description;
+                ++t.audio_parts;
+                if (mode == CatalogMode::scan) {
+                    std::cout << "a" << t.by_type << ": part " << t.audio_parts << ", " << description;
+                    if (pts) std::cout << ", source PTS " << *pts << " us";
+                    else std::cout << ", source PTS unknown";
+                    std::cout << '\n';
+                }
+                return nullptr;
+            }, warn);
+    }
+
+    void bind(const std::vector<StreamInfo>& streams) {
+        probing.clear();
+        for (const auto& info : streams) {
+            auto it = std::find_if(tracks.begin(), tracks.end(),
+                                   [&](const Track& t) { return same_track(t.info, info); });
+            if (it == tracks.end()) {
+                const auto format = identify(info);
+                tracks.push_back({info, format, unsigned(tracks.size() + 1), ++counts[format.kind]});
+                it = std::prev(tracks.end());
+            }
+            if (it->info.language.empty()) it->info.language = info.language;
+            const size_t index = size_t(it - tracks.begin());
+            if (mode != CatalogMode::inventory && it->format.is_aac()) {
+                if (mode == CatalogMode::quick && !it->properties.empty()) continue;
+                probing.emplace(info.pid, index);
+                configure_audio(index);
+            } else if (info.asset_type.empty() && ((info.type == 6 && it->format.kind == '?') ||
+                       ((info.type == 2 || info.type == 15) && it->properties.empty()))) {
+                probing.emplace(info.pid, index);
+            }
+        }
+    }
+
+    void unit(uint16_t pid, Bytes bytes, std::optional<Time> pts) {
+        const size_t index = probing.at(pid);
+        auto& track = tracks[index];
+        if (const auto it = audio.find(index); it != audio.end()) {
+            it->second->write(bytes, pts);
+            if (mode == CatalogMode::scan) return;
+        } else if (track.format.kind != '?') {
+            track.properties = stream_properties(track.info, bytes);
+        } else {
+            if (is_b24(bytes)) track.format = {'s', "ARIB B24", ".b24"};
+            else if (find_ttml(bytes, true)) track.format = {'s', "TTML PES payload", ".bin"};
+            if (track.format.kind == 's') track.by_type = ++counts['s'];
+        }
+        if (track.format.kind == 's' || !track.properties.empty()) probing.erase(pid);
+    }
+    void reset(uint16_t pid) {
+        auto it = probing.find(pid);
+        if (it != probing.end() && audio.contains(it->second)) audio.at(it->second)->reset();
+    }
+    bool ready() const {
+        // Opportunistically identify private PES, but don't wait for sparse subtitle packets.
+        return !tracks.empty() && std::none_of(probing.begin(), probing.end(), [&](const auto& entry) {
+            return tracks[entry.second].format.kind != '?';
+        });
+    }
+};
+}
+
+Catalog scan_catalog(const InputFiles& input, TransportOptions options, CatalogMode mode, const Warning& warn) {
+    TrackProbe probe(mode, warn);
+    if (mode == CatalogMode::scan) {
+        // Use the same validated pre-PMT A/V routes as demux, without a second full scan.
+        std::vector<StreamInfo> first_table;
+        ElementaryConsumer tables{
+            [&](const auto& streams) { if (first_table.empty()) first_table = streams; },
+            [](uint16_t) { return false; }, {}};
+        Demuxer head(options, [](const std::string&) {}, {}, &tables);
+        head.read(input, {2 * 1024 * 1024 + 192, [&] { return !first_table.empty(); }});
+        options.initial_ts_av = head.initial_ts_av();
+        if (!options.initial_ts_av.empty()) probe.bind(first_table);
+    }
+    ElementaryConsumer inventory{
+        [&](const auto& streams) { probe.bind(streams); },
+        [&](uint16_t pid) { return probe.probing.contains(pid); },
+        [&](uint16_t pid, Bytes b) { probe.unit(pid, b, {}); },
+        [&](uint16_t pid) { probe.reset(pid); },
+        [&](uint16_t pid, Bytes b, const PacketTime& time) { probe.unit(pid, b, time.pts); }};
+    Demuxer reader(options, warn, {}, &inventory);
+    ReadLimits limits;
+    if (mode == CatalogMode::quick) {
+        limits.bytes = 16 * 1024 * 1024;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        limits.stop = [&, deadline] {
+            return probe.ready() || std::chrono::steady_clock::now() >= deadline;
+        };
+    }
+    reader.read(input, limits);
+    if (probe.tracks.empty()) {
+        if (mode == CatalogMode::quick)
+            throw std::runtime_error("No track table for the selected service in quick probe (" +
+                                     std::to_string(reader.bytes_read()) + " bytes read). Try --scan");
+        throw std::runtime_error("No matching program or tracks found");
+    }
+    if (mode != CatalogMode::inventory) {
+        for (auto& t : probe.tracks)
+            if (t.format.is_aac() && t.properties.empty()) t.properties = "sample rate and channel layout unknown";
+    }
+    const char* name = reader.packet_size() < 0 ? "MMTS" : reader.packet_size() == 192 ? "M2TS" : "TS";
+    return {std::move(probe.tracks), name, reader.service().value(), reader.initial_ts_av(),
+            reader.services(), reader.bytes_read()};
+}
+}

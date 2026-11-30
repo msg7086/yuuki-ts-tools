@@ -18,5 +18,5 @@ bool probe_mmts(Bytes bytes);
 // Continue from the already-read probe block; the input is opened/scanned only once.
 MmtsResult read_mmts(InputReader& input, Bytes initial, const TransportOptions& options,
                      Warning warning, std::function<void(const CaptionPacket&)> on_caption,
-                     ElementaryConsumer* media);
+                     ElementaryConsumer* media, const ReadLimits& limits);
 } // namespace ts_tools

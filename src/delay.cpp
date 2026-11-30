@@ -130,7 +130,7 @@ std::map<uint16_t, AudioDelay> analyze_delays(const InputFiles& input,
             else starts.at(pid).observe(bytes, t);
         }};
     Demuxer reader(options, [](const std::string&) {}, {}, &head);
-    reader.read(input, 16 * 1024 * 1024);
+    reader.read(input, {16 * 1024 * 1024});
     std::map<uint16_t, AudioDelay> results;
     for (auto& [pid, a] : starts) {
         auto& r = a.result;

@@ -100,7 +100,7 @@ public:
     Parser(const TransportOptions& options, Warning warning, std::function<void(const CaptionPacket&)> callback,
            ElementaryConsumer* media)
         : options_(options), warning_(std::move(warning)), callback_(std::move(callback)), media_(media) {}
-    MmtsResult read(InputReader& input, Bytes initial);
+    MmtsResult read(InputReader& input, Bytes initial, const ReadLimits& limits);
 private:
     TransportOptions options_;
     Warning warning_;
@@ -133,14 +133,14 @@ void Parser::discard_fragments() {
     }
 }
 
-MmtsResult Parser::read(InputReader& input, Bytes initial) {
+MmtsResult Parser::read(InputReader& input, Bytes initial, const ReadLimits& limits) {
     constexpr size_t block = 1024 * 1024;
     std::vector<uint8_t> buffer(std::max(block, initial.size()) + 65540);
     std::copy(initial.begin(), initial.end(), buffer.begin());
     size_t size = initial.size();
     result_.bytes = size;
     uint64_t base = 0;
-    bool eof = initial.size() < block, lost = false;
+    bool eof = input.eof(), lost = false;
     for (;;) {
         size_t pos = 0;
         while (pos + 4 <= size) {
@@ -170,11 +170,13 @@ MmtsResult Parser::read(InputReader& input, Bytes initial) {
         }
         size -= pos; base += pos;
         if (eof) break;
+        if (result_.bytes >= limits.bytes || (limits.stop && limits.stop())) return std::move(result_);
         if (size) std::memmove(buffer.data(), buffer.data() + pos, size);
         // Resynchronization may retain up to three maximum-size TLV packets.
         if (buffer.size() < size + block) buffer.resize(size + block);
-        const size_t got = input.read({buffer.data() + size, block});
-        result_.bytes += got; size += got; eof = got < block;
+        const auto request = static_cast<size_t>(std::min<uint64_t>(block, limits.bytes - result_.bytes));
+        const size_t got = input.read({buffer.data() + size, request});
+        result_.bytes += got; size += got; eof = input.eof();
     }
     if (size && options_.check) options_.check->event("TLV_TRAILING_BYTES", base, -1, false);
     else if (size) warning_("Incomplete trailing TLV packet ignored");
@@ -402,6 +404,7 @@ void Parser::mpt(uint32_t flow_id, Bytes b) {
     if (selected_flow_ && (flow_id != *selected_flow_ || service != result_.service)) return;
     r.sized16(); const auto count = r.u8();
     std::map<uint16_t, Asset> assets;
+    std::vector<StreamInfo> declared;
     const Time clock = *flows_[flow_id].clock;
     auto epoch = ntp_epoch_;
     for (unsigned i = 0; i < count; ++i) {
@@ -453,7 +456,8 @@ void Parser::mpt(uint32_t flow_id, Bytes b) {
                 for (const auto& timestamp : old->second.timestamps) entry.timestamps.insert(timestamp);
                 while (entry.timestamps.size() > 64) entry.timestamps.erase(entry.timestamps.begin());
             }
-            assets.emplace(pid, std::move(entry));
+            const auto [it, inserted] = assets.emplace(pid, std::move(entry));
+            if (media_ && inserted) declared.push_back(it->second.info);
         }
     }
     selected_flow_ = flow_id; result_.service = service;
@@ -471,9 +475,13 @@ void Parser::mpt(uint32_t flow_id, Bytes b) {
         }
     }
     assets_ = std::move(assets);
-    result_.streams.clear();
-    for (const auto& [pid, asset] : assets_) { (void)pid; result_.streams.push_back(asset.info); }
-    if (media_) media_->catalog(result_.streams);
+    if (media_) {
+        result_.streams = std::move(declared);
+        media_->catalog(result_.streams);
+    } else {
+        result_.streams.clear();
+        for (const auto& [pid, asset] : assets_) { (void)pid; result_.streams.push_back(asset.info); }
+    }
 }
 
 void Parser::mpu(Flow& flow, uint16_t pid, Bytes b, uint32_t sequence, PacketTime time) {
@@ -567,7 +575,8 @@ bool probe_mmts(Bytes bytes) {
 }
 
 MmtsResult read_mmts(InputReader& input, Bytes initial, const TransportOptions& options,
-                     Warning warning, std::function<void(const CaptionPacket&)> on_caption, ElementaryConsumer* media) {
-    return Parser(options, std::move(warning), std::move(on_caption), media).read(input, initial);
+                     Warning warning, std::function<void(const CaptionPacket&)> on_caption,
+                     ElementaryConsumer* media, const ReadLimits& limits) {
+    return Parser(options, std::move(warning), std::move(on_caption), media).read(input, initial, limits);
 }
 } // namespace ts_tools

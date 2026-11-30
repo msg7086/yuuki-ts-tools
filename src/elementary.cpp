@@ -150,7 +150,12 @@ ElementaryWriter::ElementaryWriter(Format format, std::string suffix, std::ostre
     if (auto message = conversion_error(format_, suffix_); !message.empty()) throw std::runtime_error(message);
 }
 
+ElementaryWriter::ElementaryWriter(Format format, AudioPart observe, Warning warning)
+    : format_(format), suffix_(format.suffix), out_(nullptr), select_part_(std::move(observe)),
+      warning_(std::move(warning)) {}
+
 void ElementaryWriter::put(Bytes data) {
+    if (!out_) return;
     out_->write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
     if (!*out_) throw std::runtime_error("Elementary stream write failed");
     bytes_ += data.size();
@@ -235,7 +240,7 @@ void ElementaryWriter::audio_frame(AacLayout layout, uint64_t offset, unsigned s
         clock_rate_ = layout.rate;
     }
     if (emit && last_layout_ != layout) {
-        out_ = &select_part_(layout, start);
+        out_ = select_part_(layout, start);
         last_layout_ = layout;
         if (!layout.channels || !layout.rate)
             warning_("AAC layout is not signalled in a supported frame header; changes within this interval cannot be identified");
@@ -274,7 +279,7 @@ void ElementaryWriter::write(Bytes unit, std::optional<Time> pts) {
     case Framing::nal_lengths: write_nals(unit); break;
     case Framing::latm_element:
         observe_latm(unit, input_end_ - unit.size());
-        write_latm(unit);
+        if (out_) write_latm(unit);
         break;
     case Framing::loas:
         if (suffix_ == ".aac" || select_part_) convert_loas(unit);

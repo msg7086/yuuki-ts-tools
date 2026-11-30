@@ -17,6 +17,7 @@ cmake --build build --config Release --parallel 4
 
 ```sh
 tst recording.ts
+tst recording.ts --scan
 tst recording.ts v: picture.m2v a2: sound.aac
 tst recording.m2ts --service 101 v1: picture.hevc
 tst recording.mmts v: picture.h265 a: sound.aac
@@ -26,7 +27,13 @@ tst recording.ts --demux
 
 默认选择首个节目，可用 `--service` 指定。绝对编号、`v:`、`a:`、`s:` 均从 1 开始，`v:` 等价于 `v1:`。列表给出每轨可用的输出后缀。手动拆流按输出文件后缀选择格式，后缀大小写不敏感。例如对 HEVC 轨请求 `.mp4` 时，会得到 `Unsupported conversion: HEVC -> .mp4. Supported extensions: .hevc .h265`。
 
-多节目输入会列出发现的节目号。TS 轨道可显示 ISO 639 语言、MPEG-2 序列头中的画面尺寸和基础帧率，或 ADTS 头中的采样率与声道数。
+直接运行 `tst recording.ts` 或指定 `--list` 会快速列轨。TS、M2TS、MMTS 和连续 TS/M2TS 分卷共用 **16 MiB 或 1 秒**的探测预算，先到者为准。取得节目表和可探测的音视频参数后可提前结束，每次处理完一个 1 MiB 读取块就检查是否继续。耗时包含读取和解析，单次同步读取可能超过 1 秒。输出会给出实际读取的字节数。表中已经声明但尚未读到载荷的 AAC 也会列出，采样率和声道显示为未知。
+
+`tst recording.ts --scan` 读取整个录制，列出中途出现的轨道和每条 AAC 音轨的配置变化。TS/M2TS 尽可能给出每段首帧的源 PTS，单位为微秒。MMTS 音频没有可用的源 PTS 时会标为未知。拆流会自行发现晚出现的轨道。只需检查损坏时使用 `--check`。
+
+快速列轨、`--scan` 和拆流都按发现顺序分配轨号。同一张节目表中新公布的轨道按表内顺序编号，后发现的轨道追加到末尾。先发现的音轨始终可用 `a1:` 选取，即使后来的音轨 packet ID 更小。旧版按 packet ID 对 MMTS 轨道重新排序，使用旧版数字或类型编号的脚本，升级时请核对一次列表。
+
+多节目输入会列出探测范围内发现的节目号。TS 轨道可显示 ISO 639 语言、MPEG-2 序列头中的画面尺寸和基础帧率，或 AAC 头中已识别的采样率和声道配置。
 
 | 输入轨道 | 可用输出后缀 |
 | --- | --- |
