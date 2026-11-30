@@ -23,7 +23,9 @@ class OutputFile {
 public:
     explicit OutputFile(std::filesystem::path destination);
     ~OutputFile();
+    void seal();
     void commit();
+    void commit(const std::filesystem::path& destination);
     std::ofstream stream;
 private:
     std::filesystem::path destination_, directory_, temporary_;

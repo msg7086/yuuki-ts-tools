@@ -5,13 +5,14 @@
 #include <utility>
 
 namespace ts_tools {
+static constexpr unsigned aac_rates[]{96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350};
+
 std::optional<AdtsHeader> adts_header(Bytes b) {
-    static constexpr unsigned rates[]{96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350};
     if (b.size() < 7 || b[0] != 0xff || (b[1] & 0xf6) != 0xf0) return {};
     const unsigned index = (b[2] >> 2) & 15;
     const unsigned length = ((b[3] & 3u) << 11) | (unsigned(b[4]) << 3) | (b[5] >> 5);
-    if (index >= std::size(rates) || length <= ((b[1] & 1) ? 7u : 9u)) return {};
-    return AdtsHeader{length, rates[index], ((b[2] & 1u) << 2) | (b[3] >> 6),
+    if (index >= std::size(aac_rates) || length <= ((b[1] & 1) ? 7u : 9u)) return {};
+    return AdtsHeader{length, aac_rates[index], ((b[2] & 1u) << 2) | (b[3] >> 6),
                       1024u * (1 + (b[6] & 3)), unsigned(b[2] >> 6) + 1};
 }
 
@@ -145,13 +146,13 @@ private:
 }
 
 ElementaryWriter::ElementaryWriter(Format format, std::string suffix, std::ostream& out, Warning warning)
-    : format_(format), suffix_(std::move(suffix)), out_(out), warning_(std::move(warning)) {
+    : format_(format), suffix_(std::move(suffix)), out_(&out), warning_(std::move(warning)) {
     if (auto message = conversion_error(format_, suffix_); !message.empty()) throw std::runtime_error(message);
 }
 
 void ElementaryWriter::put(Bytes data) {
-    out_.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-    if (!out_) throw std::runtime_error("Elementary stream write failed");
+    out_->write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    if (!*out_) throw std::runtime_error("Elementary stream write failed");
     bytes_ += data.size();
 }
 
@@ -180,8 +181,11 @@ void ElementaryWriter::write_latm(Bytes sample) {
         if (b.get(1) || !b.get(1) || b.get(6) || b.get(4) || b.get(3))
             throw unsupported("Unsupported LATM multiplex configuration");
         AudioConfig c{b.get(5), b.get(4), b.get(4)};
-        if (c.object_type != 2 || c.frequency >= 13 || !c.channels || c.channels > 7 || b.get(3))
+        if (c.object_type != 2 || c.frequency >= 13 || !c.channels || b.get(3))
             throw unsupported("Unsupported LATM audio configuration (expected AAC-LC)");
+        if (c.channels > 7 && suffix_ == ".aac")
+            throw std::runtime_error("AAC channel configuration " + std::to_string(c.channels) +
+                                     " cannot be represented in ADTS. Supported extensions: .loas");
         if (b.get(3)) throw unsupported("Unsupported LATM frame length type");
         b.get(8); // latmBufferFullness
         if (b.get(1)) throw unsupported("Unsupported LATM other data");
@@ -215,13 +219,65 @@ void ElementaryWriter::write_latm(Bytes sample) {
     put(data);
 }
 
-void ElementaryWriter::write(Bytes unit) {
-    if (adts_) { write_adts(unit); return; }
+void ElementaryWriter::audio_frame(AacLayout layout, uint64_t offset, unsigned samples, bool emit) {
+    if (!select_part_) return;
+    // A PES timestamp applies to the first access unit starting in that PES.
+    while (!anchors_.empty() && anchors_.front().first <= offset) {
+        clock_base_ = anchors_.front().second;
+        clock_samples_ = 0;
+        anchors_.pop_front();
+    }
+    std::optional<Time> start = clock_base_;
+    if (start && clock_rate_) *start += clock_samples_ * 1000000 / clock_rate_;
+    if (clock_rate_ != layout.rate) {
+        clock_base_ = start;
+        clock_samples_ = 0;
+        clock_rate_ = layout.rate;
+    }
+    if (emit && last_layout_ != layout) {
+        out_ = &select_part_(layout, start);
+        last_layout_ = layout;
+        if (!layout.channels || !layout.rate)
+            warning_("AAC layout is not signalled in a supported frame header; changes within this interval cannot be identified");
+    }
+    clock_samples_ += samples;
+    if (!samples || !layout.rate) clock_base_.reset();
+}
+
+void ElementaryWriter::observe_latm(Bytes sample, uint64_t offset) {
+    if (!select_part_ || sample.empty()) return;
+    if (!(sample[0] & 0x80)) {
+        latm_layout_ = AacLayout{};
+        // Single-program, single-layer LATM v0. The ASC channel field is four bits (13 = 22.2).
+        if (sample.size() >= 4 && sample[0] == 0x20 && sample[1] == 0) {
+            Bits asc(sample.subspan(2));
+            const unsigned profile = asc.get(5), frequency = asc.get(4), channels = asc.get(4);
+            if (profile >= 1 && profile <= 4 && frequency < std::size(aac_rates))
+                latm_layout_ = AacLayout{profile, aac_rates[frequency], channels, asc.get(1) ? 960u : 1024u};
+        }
+    }
+    if (latm_layout_) audio_frame(*latm_layout_, offset, latm_layout_->frame_samples);
+    else if (format_.framing == Framing::loas && suffix_ == ".loas")
+        audio_frame({}, offset, 0); // Native passthrough keeps frames preceding the first StreamMuxConfig.
+}
+
+void ElementaryWriter::write(Bytes unit, std::optional<Time> pts) {
+    if (select_part_ && pts) {
+        // Only the last anchor before the earliest pending header can still be used.
+        const auto pending_start = input_end_ - pending_adts_.size() - pending_loas_.size();
+        while (anchors_.size() > 1 && anchors_[1].first <= pending_start) anchors_.pop_front();
+        anchors_.emplace_back(input_end_, *pts);
+    }
+    input_end_ += unit.size();
+    if (adts_ || (select_part_ && format_.suffix == ".aac")) { write_adts(unit); return; }
     switch (format_.framing) {
     case Framing::nal_lengths: write_nals(unit); break;
-    case Framing::latm_element: write_latm(unit); break;
+    case Framing::latm_element:
+        observe_latm(unit, input_end_ - unit.size());
+        write_latm(unit);
+        break;
     case Framing::loas:
-        if (suffix_ == ".aac") convert_loas(unit);
+        if (suffix_ == ".aac" || select_part_) convert_loas(unit);
         else put(unit);
         break;
     default: put(unit); break;
@@ -280,13 +336,16 @@ void ElementaryWriter::write_adts(Bytes data) {
     leading_bytes_ -= skip;
     pending_adts_.insert(pending_adts_.end(), data.begin() + skip, data.end());
     Bytes input = pending_adts_;
+    size_t skipped = 0;
     while (input.size() >= 7) {
         auto h = adts_header(input);
         if (!h) {
-            if (!recover_adts_) throw std::runtime_error("Lost ADTS frame sync");
+            if (adts_ && !recover_adts_) throw std::runtime_error("Lost ADTS frame sync");
+            ++skipped;
             input = input.subspan(1);
             continue;
         }
+        if (!adts_ && skipped) { put({input.data() - skipped, skipped}); skipped = 0; }
         if (input.size() < h->length) break;
         if (recover_adts_) {
             if (input.size() < h->length + 7) break;
@@ -296,43 +355,63 @@ void ElementaryWriter::write_adts(Bytes data) {
                 continue;
             }
         }
-        if ((first_adts_ || edit_frames_) && (h->rate != adts_->rate || h->samples != adts_->samples ||
-            h->channels != adts_->channels || h->profile != adts_->profile))
-            throw std::runtime_error("AAC configuration changed during delay compensation");
+        if (adts_ && (first_adts_ || edit_frames_)) {
+            if (h->rate != adts_->rate || h->samples != adts_->samples)
+                throw std::runtime_error("AAC frame duration changed during delay compensation");
+            if (first_adts_ && (h->channels != adts_->channels || h->profile != adts_->profile))
+                throw std::runtime_error("Initial AAC configuration differs from delay analysis");
+        }
         recover_adts_ = false;
         first_adts_ = false;
         auto frame = input.first(h->length);
+        audio_frame({h->profile, h->rate, h->channels, 1024, (frame[1] & 8) != 0},
+                    input_end_ - input.size(), h->samples, edit_frames_ >= 0);
         while (edit_frames_ > 0) { put(frame); --edit_frames_; }
         if (edit_frames_ < 0) ++edit_frames_;
         else put(frame);
         input = input.subspan(h->length);
     }
+    if (!adts_ && skipped) put({input.data() - skipped, skipped});
     pending_adts_.erase(pending_adts_.begin(), pending_adts_.end() - input.size());
 }
 
 void ElementaryWriter::convert_loas(Bytes pes) {
     pending_loas_.insert(pending_loas_.end(), pes.begin(), pes.end());
     Bytes input = pending_loas_;
+    const bool native = suffix_ == ".loas";
+    size_t skipped = 0;
     while (input.size() >= 3) {
         if (input[0] != 0x56 || (input[1] & 0xe0) != 0xe0) {
-            if (loas_synced_) throw std::runtime_error("Lost LOAS synchronization converting to .aac. Supported passthrough: .loas");
+            if (!native && loas_synced_) throw std::runtime_error("Lost LOAS synchronization converting to .aac. Supported passthrough: .loas");
+            ++skipped;
             input = input.subspan(1);
             continue;
         }
+        if (native && skipped) { put({input.data() - skipped, skipped}); skipped = 0; }
         const size_t size = (size_t(input[1] & 31) << 8) | input[2];
         if (input.size() < 3 + size) break;
-        write_latm(input.subspan(3, size));
+        const auto sample = input.subspan(3, size);
+        observe_latm(sample, input_end_ - input.size());
+        if (native) put(input.first(3 + size));
+        else write_latm(sample);
         loas_synced_ = true;
         input = input.subspan(3 + size);
     }
+    if (native && skipped) put({input.data() - skipped, skipped});
     pending_loas_.erase(pending_loas_.begin(), pending_loas_.end() - input.size());
 }
 
 void ElementaryWriter::finish() {
     if (pgs_prefix_ || pgs_remaining_) throw std::runtime_error("Incomplete PGS segment at end of output");
     if (adts_ && (edit_frames_ || !bytes_)) throw std::runtime_error("Audio ends before delay compensation is complete");
-    if (!pending_adts_.empty()) warning_("Incomplete trailing ADTS frame discarded");
-    if (!pending_loas_.empty()) warning_("Incomplete trailing LOAS frame discarded");
+    if (!pending_adts_.empty()) {
+        if (adts_) warning_("Incomplete trailing ADTS frame discarded");
+        else put(pending_adts_);
+    }
+    if (!pending_loas_.empty()) {
+        if (suffix_ == ".loas") put(pending_loas_);
+        else warning_("Incomplete trailing LOAS frame discarded");
+    }
 }
 
 void ElementaryWriter::reset() {
@@ -342,6 +421,12 @@ void ElementaryWriter::reset() {
         pending_adts_.clear();
         recover_adts_ = true;
     }
+    if (!adts_ && !pending_adts_.empty()) { put(pending_adts_); pending_adts_.clear(); }
+    if (suffix_ == ".loas" && !pending_loas_.empty()) put(pending_loas_);
+    anchors_.clear();
+    clock_base_.reset();
+    clock_samples_ = 0;
+    latm_layout_.reset();
     pending_loas_.clear();
     loas_synced_ = false;
     config_.reset();

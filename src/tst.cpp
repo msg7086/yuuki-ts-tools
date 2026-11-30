@@ -38,6 +38,7 @@ available extensions. MPEG-2/HEVC + ADTS AAC uses delay compensation.
 --analyze-delay reports AAC timing without extracting files.
 --video N selects the reference video. --audio N selects an audio track for analysis.
 --keep-delay keeps complete AAC frames and marks each output with its delay.
+AAC extraction splits on configuration changes by default. --no-split-on-config-change writes one file per track.
 -h, --help    Show help
 )help";
 
@@ -69,14 +70,44 @@ bool same_track(const StreamInfo& a, const StreamInfo& b) {
     // A TS component tag can follow its stream to a new PID after a PMT change.
     return a.pid == b.pid || (a.asset_type.empty() && a.component_tag >= 0);
 }
+struct OutputPart {
+    uint64_t begin = 0;
+    std::optional<AacLayout> layout;
+    std::optional<Time> pts;
+    unsigned clock_segment = 0;
+    std::unique_ptr<OutputFile> file; // The first part uses the original staging file.
+    fs::path destination;
+};
 struct Output {
     fs::path path;
     StreamInfo info;
     OutputFile file;
     ElementaryWriter writer;
-    Output(fs::path dest, const Track& t, std::string ext, Warning warn)
+    std::vector<OutputPart> parts{1};
+    std::optional<Time> keep_video_pts;
+    unsigned clock_segment = 0;
+    Output(fs::path dest, const Track& t, std::string ext, Warning warn, bool split = false)
         : path(std::move(dest)), info(t.info), file(path),
-          writer(t.format, std::move(ext), file.stream, std::move(warn)) {}
+          writer(t.format, std::move(ext), file.stream, std::move(warn)) {
+        if (split && (t.format.suffix == ".aac" || t.format.framing == Framing::loas ||
+                      t.format.framing == Framing::latm_element)) {
+            writer.split_audio([this](const AacLayout& layout, std::optional<Time> pts) -> std::ostream& {
+                if (parts.back().layout && parts.back().begin < writer.bytes_written()) {
+                    stage(parts.back()).seal();
+                    auto& part = parts.emplace_back();
+                    part.begin = writer.bytes_written();
+                    part.file = std::make_unique<OutputFile>(path);
+                }
+                auto& part = parts.back();
+                part.layout = layout;
+                part.pts = pts;
+                part.clock_segment = clock_segment;
+                return stage(part).stream;
+            });
+        }
+    }
+    OutputFile& stage(OutputPart& part) { return part.file ? *part.file : file; }
+    fs::path part_path(size_t index) const;
 };
 
 struct Catalog {
@@ -206,7 +237,7 @@ bool print_delays(const Delays& results) {
     return complete;
 }
 
-fs::path delay_filename(const fs::path& path, int64_t ms) {
+std::string unmarked_stem(const fs::path& path) {
     auto stem = utf8(path.stem());
     const auto space = stem.rfind(' ');
     if (space != stem.npos) {
@@ -215,7 +246,23 @@ fs::path delay_filename(const fs::path& path, int64_t ms) {
             tag.ends_with("ms") && tag.substr(1, tag.size() - 3).find_first_not_of("0123456789") == tag.npos))
             stem.resize(space);
     }
-    return path.parent_path() / path_from_utf8(stem + (ms > 0 ? " +" : " ") + std::to_string(ms) + "ms" + utf8(path.extension()));
+    return stem;
+}
+fs::path delay_filename(const fs::path& path, int64_t ms) {
+    return path.parent_path() / path_from_utf8(unmarked_stem(path) + (ms > 0 ? " +" : " ") + std::to_string(ms) + "ms" + utf8(path.extension()));
+}
+
+fs::path Output::part_path(size_t index) const {
+    if (parts.size() == 1) return path;
+    const auto stem = utf8(path.stem());
+    auto name = keep_video_pts ? unmarked_stem(path) : stem;
+    const auto tag = stem.substr(name.size());
+    name += index < 9 ? ".part0" : ".part";
+    name += std::to_string(index + 1);
+    if (index == 0) name += tag;
+    auto target = path.parent_path() / path_from_utf8(name + utf8(path.extension()));
+    if (!keep_video_pts || index == 0) return target;
+    return delay_filename(target, delay_ms(*parts[index].pts - *keep_video_pts));
 }
 
 struct Planned { const Track* track; fs::path path; std::string ext; };
@@ -278,6 +325,12 @@ void extract_media(const InputFiles& input, const TransportOptions& options, Out
         [&](uint16_t pid) {
             if (const auto it = routes.find(pid); it != routes.end())
                 for (auto* o : it->second) o->writer.reset();
+        },
+        [&](uint16_t pid, Bytes bytes, const PacketTime& time) {
+            for (auto* o : routes.at(pid)) {
+                o->clock_segment = time.segment;
+                o->writer.write(bytes, time.pts);
+            }
         }};
     Demuxer extract(options, warn, {}, &media);
     extract.read(input);
@@ -297,8 +350,12 @@ Format bd_format(const StreamInfo& info) {
     }
 }
 
-void publish_outputs(Outputs& outputs, bool automatic, const Warning& warn) {
-    for (const auto& o : outputs) o->writer.finish();
+void publish_outputs(Outputs& outputs, bool automatic, const Warning& warn, const InputFiles& input) {
+    std::vector<fs::path> reserved;
+    for (const auto& o : outputs) {
+        o->writer.finish();
+        reserved.push_back(o->path);
+    }
     for (const auto& o : outputs)
         if (!automatic && !o->writer.bytes_written()) throw std::runtime_error("No complete media units for " + utf8(o->path));
     for (const auto& o : outputs) {
@@ -306,8 +363,36 @@ void publish_outputs(Outputs& outputs, bool automatic, const Warning& warn) {
             warn("No complete media units for " + utf8(o->path));
             continue;
         }
-        o->file.commit();
-        std::cout << utf8(o->path) << " (" << o->writer.bytes_written() << " bytes)\n";
+        for (size_t i = 0; i < o->parts.size(); ++i) {
+            auto& part = o->parts[i];
+            part.destination = o->part_path(i);
+            if (o->parts.size() > 1) {
+                if (input.contains(part.destination) || fs::is_directory(part.destination))
+                    throw std::runtime_error("Invalid output destination: " + utf8(part.destination));
+                if (std::any_of(reserved.begin(), reserved.end(),
+                                [&](const auto& path) { return same_path(path, part.destination); }))
+                    throw std::runtime_error("Duplicate output: " + utf8(part.destination));
+                reserved.push_back(part.destination);
+            }
+            o->stage(part).seal();
+        }
+    }
+    for (const auto& o : outputs) {
+        for (size_t i = 0; i < o->parts.size(); ++i) {
+            auto& part = o->parts[i];
+            if (part.destination.empty()) continue;
+            o->stage(part).commit(part.destination);
+            const uint64_t end = i + 1 < o->parts.size() ? o->parts[i + 1].begin : o->writer.bytes_written();
+            std::cout << utf8(part.destination) << " (" << end - part.begin << " bytes)";
+            if (part.layout) {
+                if (part.layout->rate)
+                    std::cout << " AAC profile " << part.layout->profile << ", " << part.layout->rate
+                              << " Hz, channel config " << part.layout->channels;
+                else std::cout << " AAC configuration unknown";
+                if (part.pts) std::cout << ", source PTS " << *part.pts << " us";
+            }
+            std::cout << '\n';
+        }
     }
 }
 
@@ -354,7 +439,7 @@ bool run_playlist(const fs::path& path, std::vector<Request> requests, bool auto
     }
     if (audio) std::cout << "Playlist audio uses native frame timing\n";
     if (!selected.empty()) demux_playlist(pl, selected, warn);
-    publish_outputs(outputs, automatic, warn);
+    publish_outputs(outputs, automatic, warn, path);
     return damaged;
 }
 
@@ -402,7 +487,7 @@ bool is_raw_destination(const InputFiles& files, const std::string& arg) {
 int run(const std::vector<std::string>& args) {
     TransportOptions options;
     bool flags = true, automatic = false, list = false, check = false;
-    bool analyze = false, keep = false;
+    bool analyze = false, keep = false, split = true;
     std::optional<unsigned> video, audio;
     std::vector<std::string> positional;
     for (size_t i = 1; i < args.size(); ++i) {
@@ -414,6 +499,7 @@ int run(const std::vector<std::string>& args) {
         else if (arg == "--check") check = true;
         else if (arg == "--analyze-delay") analyze = true;
         else if (arg == "--keep-delay") keep = true;
+        else if (arg == "--no-split-on-config-change") split = false;
         else if (arg == "--video" || arg.starts_with("--video=") || arg == "--audio" || arg.starts_with("--audio=")) {
             auto& selected = arg.starts_with("--video") ? video : audio;
             const auto eq = arg.find('=');
@@ -461,7 +547,7 @@ int run(const std::vector<std::string>& args) {
     }
     const InputFiles files(std::move(members));
     if (files.joined() && positional.size() == first_selector + 1 && is_raw_destination(files, positional.back())) {
-        if (automatic || list || check || analyze || keep || video || audio || options.service)
+        if (automatic || list || check || analyze || keep || !split || video || audio || options.service)
             throw std::runtime_error("Raw AAC join takes input parts and an output path without track or transport options");
         const auto path = path_from_utf8(positional.back());
         const auto ext = output_extension(path);
@@ -562,9 +648,10 @@ int run(const std::vector<std::string>& args) {
             throw std::runtime_error("Invalid final output: " + utf8(p.path));
         for (const auto& o : outputs)
             if (same_path(o->path, p.path)) throw std::runtime_error("Duplicate output: " + utf8(p.path));
-        auto o = std::make_unique<Output>(p.path, *p.track, p.ext, warn);
+        auto o = std::make_unique<Output>(p.path, *p.track, p.ext, warn, split);
         if (it != delays.end()) {
             const auto& d = it->second;
+            if (keep) o->keep_video_pts = d.video_pts;
             const double frame_us = 1000000.0 * d.header.samples / d.header.rate;
             const int64_t frames = keep ? 0 : std::llround(*d.value / frame_us);
             o->writer.adjust_adts(d.header, d.leading_bytes, frames);
@@ -574,7 +661,18 @@ int run(const std::vector<std::string>& args) {
         outputs.push_back(std::move(o));
     }
     extract_media(files, options, outputs, warn);
-    publish_outputs(outputs, automatic, warn);
+    for (const auto& o : outputs) {
+        if (!o->keep_video_pts) continue;
+        for (size_t i = 1; i < o->parts.size(); ++i) {
+            const auto& part = o->parts[i];
+            if (!part.pts || part.clock_segment != o->parts.front().clock_segment) {
+                std::cerr << "Cannot mark delay for part " << i + 1 << " of " << utf8(o->path)
+                          << ": no source PTS on the reference video clock\n";
+                return 3;
+            }
+        }
+    }
+    publish_outputs(outputs, automatic, warn, files);
     if (warnings) std::cerr << warnings << " reader/writer warning(s)\n";
     return warnings || damaged ? 2 : 0;
 }

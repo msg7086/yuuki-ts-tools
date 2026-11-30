@@ -1,7 +1,9 @@
 #pragma once
 #include "transport.hpp"
+#include <deque>
 #include <iosfwd>
 #include <string_view>
+#include <utility>
 
 namespace ts_tools {
 enum class Framing { pes, nal_lengths, latm_element, loas, mmt_sample };
@@ -20,10 +22,19 @@ std::string stream_properties(const StreamInfo& info, Bytes data);
 std::vector<std::string_view> suffixes(Format format);
 std::string conversion_error(Format format, std::string_view suffix);
 
+// AAC configuration fields that affect playback. Bitrate and LATM buffer fullness can vary per frame.
+struct AacLayout {
+    unsigned profile, rate, channels, frame_samples;
+    bool mpeg2 = false;
+    bool operator==(const AacLayout&) const = default;
+};
+using AudioPart = std::function<std::ostream&(const AacLayout&, std::optional<Time>)>;
+
 class ElementaryWriter {
 public:
     ElementaryWriter(Format format, std::string suffix, std::ostream& out, Warning warning);
-    void write(Bytes unit);
+    void write(Bytes unit, std::optional<Time> pts = {});
+    void split_audio(AudioPart select_part) { select_part_ = std::move(select_part); }
     void write_bd_pgs(Bytes unit, const PacketTime& time, int64_t clip_midpoint, int64_t title_origin);
     void finish();
     void reset();
@@ -33,7 +44,14 @@ private:
     struct AudioConfig { unsigned object_type, frequency, channels; };
     Format format_;
     std::string suffix_;
-    std::ostream& out_;
+    std::ostream* out_;
+    AudioPart select_part_;
+    std::optional<AacLayout> last_layout_, latm_layout_;
+    uint64_t input_end_ = 0;
+    std::deque<std::pair<uint64_t, Time>> anchors_;
+    std::optional<Time> clock_base_;
+    int64_t clock_samples_ = 0;
+    unsigned clock_rate_ = 0;
     Warning warning_;
     std::optional<AudioConfig> config_;
     bool missing_config_reported_ = false;
@@ -51,6 +69,8 @@ private:
     void put(Bytes data);
     void write_nals(Bytes sample);
     void write_latm(Bytes sample);
+    void observe_latm(Bytes sample, uint64_t offset);
+    void audio_frame(AacLayout layout, uint64_t offset, unsigned samples, bool emit = true);
     void convert_loas(Bytes pes);
 };
 }

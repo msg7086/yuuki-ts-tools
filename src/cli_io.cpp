@@ -101,16 +101,21 @@ OutputFile::~OutputFile() {
     fs::remove(temporary_, ignored);
     fs::remove(directory_, ignored);
 }
-void OutputFile::commit() {
+void OutputFile::seal() {
+    if (!stream.is_open()) return;
     stream.flush();
     if (!stream) throw std::runtime_error("Output flush failed");
     stream.close();
     if (stream.fail()) throw std::runtime_error("Output close failed");
+}
+void OutputFile::commit() { commit(destination_); }
+void OutputFile::commit(const fs::path& destination) {
+    seal();
 #ifdef _WIN32
-    if (!MoveFileExW(temporary_.c_str(), destination_.c_str(), MOVEFILE_REPLACE_EXISTING))
+    if (!MoveFileExW(temporary_.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING))
         throw std::runtime_error("Cannot publish output, Windows error " + std::to_string(GetLastError()));
 #else
-    fs::rename(temporary_, destination_);
+    fs::rename(temporary_, destination);
 #endif
 }
 static int guarded_cli(const std::vector<std::string>& args, Command run) {
