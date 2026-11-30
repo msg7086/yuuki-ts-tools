@@ -351,6 +351,21 @@ bool run_playlist(const fs::path& path, std::vector<Request> requests, bool auto
             std::cout << "  " << it.clip << ".m2ts [" << bd_timestamp(it.in) << ", " << bd_timestamp(it.out)
                       << ") STC " << unsigned(it.stc) << " connection " << unsigned(it.connection) << '\n';
         if (!pl.limitation.empty()) std::cout << "Unsupported media extraction: " << pl.limitation << '\n';
+        // STN gives the playlist order and languages. Probe only the first clip for codec headers.
+        try {
+            const auto clip = resolve_clip(path, pl.items.front());
+            TransportOptions probe_options;
+            probe_options.disc_clip = true;
+            const auto sample = scan_catalog(clip.stream, probe_options, CatalogMode::quick, [](const auto&){});
+            for (auto& t : tracks) {
+                auto match = std::find_if(sample.tracks.begin(), sample.tracks.end(), [&](const Track& p) {
+                    return p.info.pid == t.info.pid && p.info.type == t.info.type;
+                });
+                if (match != sample.tracks.end()) t.properties = match->properties;
+            }
+        } catch (const std::runtime_error& e) {
+            std::cerr << "Clip properties unavailable: " << e.what() << '\n';
+        }
         list_tracks(tracks);
         return damaged;
     }

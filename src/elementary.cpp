@@ -1,5 +1,6 @@
 #include "elementary.hpp"
 #include "bit_reader.hpp"
+#include "audio_probe.hpp"
 #include <algorithm>
 #include <ostream>
 #include <stdexcept>
@@ -56,6 +57,7 @@ uint64_t join_adts(const InputFiles& files, std::ostream& out) {
 }
 
 std::string stream_properties(const StreamInfo& info, Bytes data) {
+    if (info.type == 0x81 || (info.hdmv && info.type >= 0x80 && info.type <= 0x86)) return disc_audio_properties(info.type, data);
     if (info.type == 0x0f) {
         if (auto a = adts_header(data)) {
             auto result = std::to_string(a->rate) + " Hz";

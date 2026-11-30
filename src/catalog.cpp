@@ -84,7 +84,8 @@ struct TrackProbe {
                 probing.emplace(info.pid, index);
                 video.try_emplace(index, it->format.suffix == ".hevc", it->format.framing == Framing::nal_lengths);
             } else if (info.asset_type.empty() && ((info.type == 6 && it->format.kind == '?') ||
-                       ((info.type == 2 || info.type == 15) && it->properties.empty()))) {
+                       ((info.type == 2 || info.type == 15 || (mode != CatalogMode::inventory && (info.type == 0x81 ||
+                          (info.hdmv && info.type >= 0x80 && info.type <= 0x86)))) && it->properties.empty()))) {
                 probing.emplace(info.pid, index);
             }
         }
