@@ -29,6 +29,9 @@ struct BdPlaylist {
     uint64_t duration = 0;
     std::string limitation;
     std::string timeline_limitation;
+    const std::string& extraction_limitation() const {
+        return limitation.empty() ? timeline_limitation : limitation;
+    }
     bool has_auxiliary = false; // Subpaths or non-primary STN groups are omitted from media selection.
 };
 struct BdTitle {

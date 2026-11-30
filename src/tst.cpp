@@ -359,7 +359,7 @@ bool run_playlist(const fs::path& path, std::vector<Request> requests, bool auto
         for (const auto& it : pl.items)
             std::cout << "  " << it.clip << ".m2ts [" << bd_timestamp(it.in) << ", " << bd_timestamp(it.out)
                       << ") STC " << unsigned(it.stc) << " connection " << unsigned(it.connection) << '\n';
-        if (!pl.limitation.empty()) std::cout << "Unsupported media extraction: " << pl.limitation << '\n';
+        if (!pl.extraction_limitation().empty()) std::cout << "Unsupported media extraction: " << pl.extraction_limitation() << '\n';
         // STN gives the playlist order and languages. Probe only the first clip for codec headers.
         try {
             const auto clip = resolve_clip(path, pl.items.front());

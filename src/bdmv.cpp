@@ -69,9 +69,10 @@ void read_item(Fields item, BdPlaylist& pl, unsigned angle) {
     it.out = item.integer(4);
     if (it.out < it.in) throw std::runtime_error("Invalid PlayItem IN/OUT range");
     item.take(9);
-    if (item.integer(1)) {
-        limit(pl, "still playback");
-        pl.timeline_limitation = "still playback";
+    const auto still_mode = item.integer(1);
+    if (still_mode) {
+        if (still_mode > 2) limit(pl, "unknown still mode");
+        pl.timeline_limitation = still_mode > 2 ? "unknown still mode" : "still playback";
     }
     item.take(2);
     if (flags & 16) {
@@ -212,7 +213,7 @@ std::vector<BdTitle> disc_titles(const fs::path& input, const Warning& warn) {
         if (!e.is_regular_file() || !is_mpls(e.path())) continue;
         try {
             auto pl = read_playlist(e.path());
-            titles.push_back({e.path(), pl.duration, pl.items.size(), std::move(pl.limitation), pl.has_auxiliary});
+            titles.push_back({e.path(), pl.duration, pl.items.size(), pl.extraction_limitation(), pl.has_auxiliary});
         } catch (const std::runtime_error& error) {
             warn(utf8(e.path().filename()) + ": " + error.what());
         }

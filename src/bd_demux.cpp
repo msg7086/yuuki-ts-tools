@@ -207,7 +207,7 @@ struct AudioJoin {
 }
 
 void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& selected, const Warning& warn) {
-    if (!pl.limitation.empty()) throw std::runtime_error("Unsupported playlist extraction: " + pl.limitation);
+    if (!pl.extraction_limitation().empty()) throw std::runtime_error("Unsupported playlist extraction: " + pl.extraction_limitation());
     std::map<const ElementaryWriter*, AudioJoin> audio_clocks;
     std::map<const ElementaryWriter*, DolbyCut> dolby;
     uint64_t title_time = 0;
