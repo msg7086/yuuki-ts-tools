@@ -66,6 +66,7 @@ Format identify(const StreamInfo& info) {
 std::vector<std::string_view> suffixes(Format f) {
     if (f.suffix.empty()) return {};
     std::vector<std::string_view> result{f.suffix};
+    if (f.suffix == ".sup") result.push_back(".pgs");
     if (f.suffix == ".hevc") result.push_back(".h265");
     if (f.suffix == ".h264") result.push_back(".avc");
     if (f.framing == Framing::latm_element || f.framing == Framing::loas) result.push_back(".aac");
@@ -189,6 +190,47 @@ void ElementaryWriter::write(Bytes unit) {
     }
 }
 
+void ElementaryWriter::write_bd_pgs(Bytes unit, const PacketTime& time, int64_t clip_midpoint, int64_t title_origin) {
+    if (suffix_ == ".pgs") { put(unit); return; }
+    auto unwrap90 = [](uint64_t raw, int64_t reference) {
+        constexpr int64_t period = int64_t{1} << 33;
+        auto delta = (static_cast<int64_t>(raw) - reference) % period;
+        if (delta > period / 2) delta -= period;
+        if (delta < -period / 2) delta += period;
+        return reference + delta;
+    };
+    auto stamp = [&](size_t index, int64_t source_time) {
+        const auto ticks = std::max<int64_t>(0, title_origin + source_time);
+        if (ticks > UINT32_MAX) throw std::runtime_error("Subtitle time exceeds the 32-bit SUP timestamp range");
+        for (unsigned i = 0; i < 4; ++i) sup_header_[index + i] = uint8_t(ticks >> (24 - i * 8));
+    };
+    while (!unit.empty()) {
+        if (pgs_remaining_) {
+            const auto count = std::min(pgs_remaining_, unit.size());
+            put(unit.first(count));
+            pgs_remaining_ -= count;
+            unit = unit.subspan(count);
+            continue;
+        }
+        if (!pgs_prefix_) {
+            if (!time.raw_pts90) throw std::runtime_error("PGS segment lacks a presentation timestamp");
+            sup_header_ = {'P', 'G'};
+            const auto pts = unwrap90(*time.raw_pts90, clip_midpoint);
+            stamp(2, pts);
+            stamp(6, time.raw_dts90 ? unwrap90(*time.raw_dts90, pts) : pts);
+        }
+        const auto count = std::min(3 - pgs_prefix_, unit.size());
+        std::copy_n(unit.begin(), count, sup_header_.begin() + 10 + pgs_prefix_);
+        pgs_prefix_ += count;
+        unit = unit.subspan(count);
+        if (pgs_prefix_ == 3) {
+            put(sup_header_);
+            pgs_remaining_ = (size_t(sup_header_[11]) << 8) | sup_header_[12];
+            pgs_prefix_ = 0;
+        }
+    }
+}
+
 void ElementaryWriter::adjust_adts(AdtsHeader header, size_t leading_bytes, int64_t frames) {
     adts_ = header;
     leading_bytes_ = leading_bytes;
@@ -249,12 +291,14 @@ void ElementaryWriter::convert_loas(Bytes pes) {
 }
 
 void ElementaryWriter::finish() {
+    if (pgs_prefix_ || pgs_remaining_) throw std::runtime_error("Incomplete PGS segment at end of output");
     if (adts_ && (edit_frames_ || !bytes_)) throw std::runtime_error("Audio ends before delay compensation is complete");
     if (!pending_adts_.empty()) warning_("Incomplete trailing ADTS frame discarded");
     if (!pending_loas_.empty()) warning_("Incomplete trailing LOAS frame discarded");
 }
 
 void ElementaryWriter::reset() {
+    if (pgs_prefix_ || pgs_remaining_) throw std::runtime_error("Incomplete PGS segment at stream boundary");
     if (adts_) {
         if (edit_frames_ || first_adts_) throw std::runtime_error("Discontinuity during AAC start adjustment");
         pending_adts_.clear();

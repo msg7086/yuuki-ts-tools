@@ -512,6 +512,11 @@ void Demuxer::emit_pes(uint16_t pid, Assembly& a) {
                 a.time.pts = unwrap_time(*raw, uint64_t{1} << 33, 90000, pcr ? pcr : last_pts_);
                 last_pts_ = a.time.pts;
             }
+            if (options_.disc_clip && flags == 3 && b[8] >= 10) {
+                const auto dts = decode_pts(b.subspan(14, 5), 1);
+                if (dts) a.time.raw_dts90 = *dts;
+                else warning_("Invalid DTS encoding on PID " + std::to_string(pid));
+            }
         }
     }
     if (kinds_[pid] == Kind::elementary) {

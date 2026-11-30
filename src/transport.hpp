@@ -23,6 +23,7 @@ struct PacketTime {
     std::optional<Time> pts, pcr, ats, origin;
     std::optional<Time> av, pcr_origin, ats_origin;
     std::optional<uint64_t> raw_pts90 = {}; // Original 33-bit PES timestamp for disc edit points.
+    std::optional<uint64_t> raw_dts90 = {};
 };
 
 struct CaptionPacket {

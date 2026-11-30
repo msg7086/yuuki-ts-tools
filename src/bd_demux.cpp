@@ -132,6 +132,7 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
         const bool seamless = index && item.connection != 1;
         const bool joined = seamless || (index + 1 < pl.items.size() && pl.items[index + 1].connection != 1);
         const int64_t origin = (static_cast<int64_t>(title_time) - item.in) * 2;
+        const int64_t midpoint90 = int64_t(item.in) + item.out;
         title_time += item.out - item.in;
         const auto clip = resolve_clip(pl.path, item);
         std::map<uint16_t, std::vector<const BdSelection*>> routes;
@@ -166,7 +167,10 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
                 } catch (const std::runtime_error& error) {
                     throw std::runtime_error(item.clip + ".m2ts PID " + std::to_string(pid) + ": " + error.what());
                 }
-                for (const auto* s : destinations) s->writer->write(unit);
+                for (const auto* dest : destinations) {
+                    if (info.type == 0x90) dest->writer->write_bd_pgs(unit, time, midpoint90, origin);
+                    else dest->writer->write(unit);
+                }
                 written.insert(pid);
             }
         };

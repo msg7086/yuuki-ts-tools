@@ -276,6 +276,7 @@ Format bd_format(const StreamInfo& info) {
     case 0x82: return {'a', "DTS", ".dts"};
     case 0x85: return {'a', "DTS-HD High Resolution", ".dtshd"};
     case 0x86: return {'a', "DTS-HD Master Audio", ".dtshd"};
+    case 0x90: return {'s', "PGS", ".sup"};
     case 0x80: return {'a', "Blu-ray LPCM", ""};
     case 0x83: return {'a', "Dolby TrueHD", ""};
     case 0x84: return {'a', "Dolby Digital Plus", ""};

@@ -23,6 +23,7 @@ class ElementaryWriter {
 public:
     ElementaryWriter(Format format, std::string suffix, std::ostream& out, Warning warning);
     void write(Bytes unit);
+    void write_bd_pgs(Bytes unit, const PacketTime& time, int64_t clip_midpoint, int64_t title_origin);
     void finish();
     void reset();
     void adjust_adts(AdtsHeader header, size_t leading_bytes, int64_t frames);
@@ -42,6 +43,8 @@ private:
     int64_t edit_frames_ = 0;
     bool first_adts_ = true, recover_adts_ = false;
     std::vector<uint8_t> pending_adts_;
+    std::array<uint8_t, 13> sup_header_{};
+    size_t pgs_prefix_ = 0, pgs_remaining_ = 0;
     void write_adts(Bytes data);
     bool loas_synced_ = false;
     void put(Bytes data);
