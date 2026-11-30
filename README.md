@@ -1,6 +1,6 @@
 # TS Tools
 
-`tst` 从本地 TS、M2TS、MMTS 录制中列轨并拆流。`ts2ass` 从这些录制中提取广播字幕，支持批量导出 ASS。两个命令共享 TS Tools 的传输读取器和输出文件管理。运行时无需 FFmpeg。
+`tst` 从本地 TS、M2TS、MMTS 录制和 Blu-ray 播放列表中列轨并拆流。`ts2ass` 从广播录制中提取字幕，支持批量导出 ASS。两个命令共享 TS Tools 的传输读取器和输出文件管理。运行时无需 FFmpeg。
 
 ## 构建
 
@@ -53,11 +53,19 @@ tst recording.ts --demux
 tst Movie/BDMV
 tst Movie/BDMV "1)"
 tst Movie/BDMV/PLAYLIST/00800.mpls 1: chapters.txt
+tst Movie/BDMV "1)" v: movie.hevc a: soundtrack.dtshd s: subtitles.pgs
+tst Movie/BDMV "1)" --demux
 ```
 
 光盘根目录和 `BDMV` 目录都可用于列标题。每个播放列表单独列出，先按时长降序，再按文件名排序。同一部电影的不同剪辑或语言版本各自保留。可以用带括号的标题号或直接用 MPLS 文件选择。列表显示播放顺序、片段编号、IN/OUT、STC 和连接类型；轨号按播放列表中第一段的主轨道表排列。
 
 有章节时，绝对轨号 `1:` 用于导出 OGM 章节文本。章节时间从所选标题的开头计算，取整到毫秒。只使用入口标记，合并重合的入口；有多个章节且最后一个入口距离片尾不足一秒时，将它视为跳至片尾的标记。
+
+播放列表拆流需要同一 BDMV 下的 `CLIPINF` 和 `STREAM`。程序按每个 PlayItem 的 STN 槽位、编码属性、语言和 PID 选择轨道，用 CLPI 核对文件长度与时钟范围。完整片段支持常见的 MPEG-2、AVC、HEVC、AC-3 和 PGS 段载荷；Blu-ray DTS 写入 `.dts`，DTS-HD 保留核心与扩展写入 `.dtshd`。自动拆流把章节和媒体写到**当前目录**，文件名为 `播放列表编号.绝对轨号.后缀`。
+
+单段音频保留原始音帧。无缝连接的 AC-3 和带 48 kHz 核心的 DTS / DTS-HD 根据标题时间线处理接缝处重叠的帧。播放列表上的 `--check` 和广播 AAC 延迟选项尚未开放。
+
+片段内剪辑按 45 kHz 的 IN（含）和 OUT（不含）选择带时间戳的 PES。内部视频 IN 需要携带参数集的 AVC/HEVC IDR 或闭合 GOP 的 MPEG-2 I 帧，跨 OUT 的重排会报错。内部音频剪辑支持每个 PES 一个 AC-3/DTS 帧或 DTS-HD 核心/扩展帧。内部字幕剪辑、多时钟序列、多角度、子路径、静帧播放、跨段主轨配置变化会报告不支持。可直接查看这些列表的元数据。
 
 ## 音频延迟分析
 

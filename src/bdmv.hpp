@@ -8,6 +8,7 @@ struct BdItem {
     uint8_t stc, connection;
     uint32_t in, out; // Clock ticks at 45 kHz in this clip.
     std::vector<StreamInfo> streams; // Primary STN slots, in playlist order.
+    std::vector<uint8_t> attributes; // Length-prefixed STN coding attributes in slot order.
 };
 struct BdPlaylist {
     std::filesystem::path path;
@@ -28,4 +29,16 @@ BdPlaylist read_playlist(const std::filesystem::path& path);
 std::vector<BdTitle> disc_titles(const std::filesystem::path& input, const Warning& warn);
 std::string bd_timestamp(uint64_t ticks);
 std::string bd_chapter_text(const BdPlaylist& playlist);
+struct BdClip {
+    std::filesystem::path stream, clpi;
+    uint32_t start, end;
+};
+BdClip resolve_clip(const std::filesystem::path& playlist, const BdItem& item);
+class ElementaryWriter;
+struct BdSelection {
+    size_t slot;
+    char kind;
+    ElementaryWriter* writer;
+};
+void demux_playlist(const BdPlaylist& playlist, const std::vector<BdSelection>& selected, const Warning& warn);
 }

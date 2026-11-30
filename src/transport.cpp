@@ -182,6 +182,7 @@ void Demuxer::read(const std::filesystem::path& path, uint64_t probe_limit) {
     else if (remaining) warning_("Incomplete trailing TS packet ignored");
     for (auto& [pid, a] : assembly_) {
         if (!a.collecting || a.data.empty()) continue;
+        if (options_.disc_clip && pmt_version_ >= 0 && kinds_[pid] == Kind::section) continue;
         if (options_.check) {
             options_.check->event("TS_TRAILING_UNIT", base, pid, false);
         } else if (kinds_[pid] != Kind::av && a.expected && *a.expected == 0) emit_pes(pid, a);
@@ -506,6 +507,7 @@ void Demuxer::emit_pes(uint16_t pid, Assembly& a) {
             const auto raw = b[8] >= (flags == 3 ? 10 : 5) ? decode_pts(b.subspan(9, 5), flags) : std::nullopt;
             if (!raw) warning_("Invalid PTS encoding on PID " + std::to_string(pid));
             else {
+                a.time.raw_pts90 = *raw;
                 const auto pcr = a.time.pcr ? a.time.pcr : pcr_;
                 a.time.pts = unwrap_time(*raw, uint64_t{1} << 33, 90000, pcr ? pcr : last_pts_);
                 last_pts_ = a.time.pts;

@@ -91,6 +91,8 @@ void read_item(Fields item, BdPlaylist& pl) {
             auto entry = stn.section(1);
             auto attr = stn.section(1);
             if (entry.integer(1) != 1) { limit(pl, "subpath stream"); continue; }
+            it.attributes.push_back(static_cast<uint8_t>(attr.data.size()));
+            it.attributes.insert(it.attributes.end(), attr.data.begin(), attr.data.end());
             StreamInfo info{};
             info.pid = entry.integer(2);
             if (info.pid < 0x10 || info.pid >= 0x1fff || !pids.insert(info.pid).second)
@@ -105,7 +107,8 @@ void read_item(Fields item, BdPlaylist& pl) {
     }
     if (!pl.items.empty()) {
         const auto& first = pl.items.front().streams;
-        if (!std::equal(first.begin(), first.end(), it.streams.begin(), it.streams.end(),
+        if (it.attributes != pl.items.front().attributes ||
+            !std::equal(first.begin(), first.end(), it.streams.begin(), it.streams.end(),
                         [](const auto& a, const auto& b){ return a.type == b.type && a.language == b.language; }))
             limit(pl, "primary track layout changes between PlayItems");
     }
@@ -211,5 +214,35 @@ std::string bd_chapter_text(const BdPlaylist& pl) {
         text << key.str() << '=' << bd_timestamp(pl.chapters[i]) << "\r\n" << key.str() << "NAME=\r\n";
     }
     return text.str();
+}
+
+BdClip resolve_clip(const fs::path& playlist, const BdItem& item) {
+    auto root = fs::absolute(playlist).lexically_normal().parent_path().parent_path();
+    auto disc_file = [&](const char* dir, const char* ext, const char* upper) {
+        auto p = root / dir / (item.clip + ext);
+        if (!fs::is_regular_file(p)) p.replace_extension(upper);
+        if (!fs::is_regular_file(p)) throw std::runtime_error("Missing clip file: " + utf8(p));
+        return p;
+    };
+    BdClip clip{disc_file("STREAM", ".m2ts", ".M2TS"), disc_file("CLIPINF", ".clpi", ".CLPI"), 0, 0};
+    const auto bytes = metadata(clip.clpi);
+    Fields f{bytes};
+    header(f, "HDMV");
+    auto seq = at(bytes, f.integer(4)).section(4);
+    auto info = at(bytes, 40).section(4);
+    info.take(12);
+    const uint64_t packets = info.integer(4);
+    if (!packets || fs::file_size(clip.stream) != packets * 192)
+        throw std::runtime_error("M2TS length does not match CLPI: " + item.clip);
+    seq.take(1);
+    if (seq.integer(1) != 1 || seq.integer(4) != 0 || seq.integer(1) != 1 || seq.integer(1) != item.stc)
+        throw std::runtime_error("Unsupported ATC/STC sequence in " + item.clip);
+    seq.take(2); // PCR PID
+    if (seq.integer(4) != 0) throw std::runtime_error("Unsupported STC packet offset in " + item.clip);
+    clip.start = seq.integer(4);
+    clip.end = seq.integer(4);
+    if (item.in < clip.start || item.out > clip.end || item.out <= item.in)
+        throw std::runtime_error("PlayItem outside CLPI presentation range: " + item.clip);
+    return clip;
 }
 }

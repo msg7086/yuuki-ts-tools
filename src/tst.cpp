@@ -273,9 +273,9 @@ void extract_media(const fs::path& input, const TransportOptions& options, Outpu
 
 Format bd_format(const StreamInfo& info) {
     switch (info.type) {
-    case 0x82: return {'a', "DTS", ""};
-    case 0x85: return {'a', "DTS-HD High Resolution", ""};
-    case 0x86: return {'a', "DTS-HD Master Audio", ""};
+    case 0x82: return {'a', "DTS", ".dts"};
+    case 0x85: return {'a', "DTS-HD High Resolution", ".dtshd"};
+    case 0x86: return {'a', "DTS-HD Master Audio", ".dtshd"};
     case 0x80: return {'a', "Blu-ray LPCM", ""};
     case 0x83: return {'a', "Dolby TrueHD", ""};
     case 0x84: return {'a', "Dolby Digital Plus", ""};
@@ -284,7 +284,21 @@ Format bd_format(const StreamInfo& info) {
     }
 }
 
-int run_playlist(const fs::path& path, std::vector<Request> requests, bool automatic) {
+void publish_outputs(Outputs& outputs, bool automatic, const Warning& warn) {
+    for (const auto& o : outputs) o->writer.finish();
+    for (const auto& o : outputs)
+        if (!automatic && !o->writer.bytes_written()) throw std::runtime_error("No complete media units for " + utf8(o->path));
+    for (const auto& o : outputs) {
+        if (!o->writer.bytes_written()) {
+            warn("No complete media units for " + utf8(o->path));
+            continue;
+        }
+        o->file.commit();
+        std::cout << utf8(o->path) << " (" << o->writer.bytes_written() << " bytes)\n";
+    }
+}
+
+void run_playlist(const fs::path& path, std::vector<Request> requests, bool automatic, const Warning& warn) {
     const auto pl = read_playlist(path);
     std::cout << utf8(path.filename()) << "  " << bd_timestamp(pl.duration) << "  "
               << pl.items.size() << " PlayItems\n";
@@ -302,16 +316,29 @@ int run_playlist(const fs::path& path, std::vector<Request> requests, bool autom
                       << ") STC " << unsigned(it.stc) << " connection " << unsigned(it.connection) << '\n';
         if (!pl.limitation.empty()) std::cout << "Unsupported media extraction: " << pl.limitation << '\n';
         list_tracks(tracks);
-        return 0;
+        return;
     }
     auto plans = plan_outputs(path, tracks, std::move(requests), automatic, true);
-    if (plans.size() != 1 || plans.front().track->format.kind != 'c')
-        throw std::runtime_error("Playlist media extraction unavailable");
-    OutputFile file(plans.front().path);
-    file.stream << bd_chapter_text(pl);
-    file.commit();
-    std::cout << utf8(plans.front().path) << '\n';
-    return 0;
+    Outputs outputs;
+    std::vector<BdSelection> selected;
+    bool audio = false;
+    const auto* first_media = tracks.data() + (pl.chapters.empty() ? 0 : 1);
+    for (const auto& p : plans) {
+        for (const auto& o : outputs)
+            if (same_path(o->path, p.path)) throw std::runtime_error("Duplicate output: " + utf8(p.path));
+        auto& o = outputs.emplace_back(std::make_unique<Output>(p.path, *p.track, p.ext, warn));
+        if (p.track->format.kind == 'c') {
+            const auto chapters = bd_chapter_text(pl);
+            o->writer.write({reinterpret_cast<const uint8_t*>(chapters.data()), chapters.size()});
+        } else {
+            const size_t slot = static_cast<size_t>(p.track - first_media);
+            selected.push_back({slot, p.track->format.kind, &o->writer});
+            audio |= p.track->format.kind == 'a';
+        }
+    }
+    if (audio) std::cout << "Playlist audio uses native frame timing\n";
+    if (!selected.empty()) demux_playlist(pl, selected, warn);
+    publish_outputs(outputs, automatic, warn);
 }
 
 int run(const std::vector<std::string>& args) {
@@ -388,13 +415,16 @@ int run(const std::vector<std::string>& args) {
     }
     if ((automatic && list) || (!requests.empty() && (automatic || list)))
         throw std::runtime_error("Choose one of --list, --demux, or explicit outputs");
-    if (playlist) return run_playlist(input, std::move(requests), automatic);
 
     unsigned warnings = 0;
     Warning warn = [&](const std::string& message) {
         if (++warnings <= 16) std::cerr << "warning: " << message << '\n';
         else if (warnings == 17) std::cerr << "warning: further messages suppressed\n";
     };
+    if (playlist) {
+        run_playlist(input, std::move(requests), automatic, warn);
+        return warnings ? 2 : 0;
+    }
     const bool extracting = automatic || !requests.empty();
     if (analyze && (extracting || list)) throw std::runtime_error("--analyze-delay is a standalone analysis");
     if (!analyze && audio) throw std::runtime_error("--audio requires --analyze-delay");
@@ -469,17 +499,7 @@ int run(const std::vector<std::string>& args) {
         outputs.push_back(std::move(o));
     }
     extract_media(input, options, outputs, warn);
-    for (const auto& o : outputs) o->writer.finish();
-    for (const auto& o : outputs)
-        if (!automatic && !o->writer.bytes_written()) throw std::runtime_error("No complete media units for " + utf8(o->path));
-    for (const auto& o : outputs) {
-        if (!o->writer.bytes_written()) {
-            warn("No complete media units for " + utf8(o->path));
-            continue;
-        }
-        o->file.commit();
-        std::cout << utf8(o->path) << " (" << o->writer.bytes_written() << " bytes)\n";
-    }
+    publish_outputs(outputs, automatic, warn);
     if (warnings) std::cerr << warnings << " reader/writer warning(s)\n";
     return warnings || damaged ? 2 : 0;
 }

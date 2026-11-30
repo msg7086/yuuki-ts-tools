@@ -22,6 +22,7 @@ struct PacketTime {
     unsigned segment = 0;
     std::optional<Time> pts, pcr, ats, origin;
     std::optional<Time> av, pcr_origin, ats_origin;
+    std::optional<uint64_t> raw_pts90 = {}; // Original 33-bit PES timestamp for disc edit points.
 };
 
 struct CaptionPacket {
@@ -54,6 +55,7 @@ struct TransportOptions {
     int packet_size = 0; // auto, 188, 192, or -1 for variable-length MMTS/TLV
     StreamCheck* check = nullptr;
     std::vector<StreamInfo> initial_ts_av = {};
+    bool disc_clip = false; // An authored clip may end within a repeat of its PAT or PMT.
 };
 
 // Each valid program table updates the routing before its payload is delivered.
@@ -79,6 +81,7 @@ public:
     [[nodiscard]] uint64_t packets_read() const { return packets_read_; }
     [[nodiscard]] int packet_size() const { return packet_size_; }
     [[nodiscard]] unsigned segment() const { return segment_; }
+    [[nodiscard]] bool has_pmt() const { return pmt_version_ >= 0; }
     [[nodiscard]] const std::vector<StreamInfo>& initial_ts_av() const { return initial_ts_av_; }
     [[nodiscard]] const std::set<uint16_t>& services() const { return services_; }
 
