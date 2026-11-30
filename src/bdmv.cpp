@@ -1,5 +1,6 @@
 #include "bdmv.hpp"
 #include "cli_io.hpp"
+#include "bit_reader.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -247,14 +248,95 @@ BdClip resolve_clip(const fs::path& playlist, const BdItem& item) {
     clip.expected_bytes = uint64_t(info.integer(4)) * 192;
     if (!clip.expected_bytes) throw std::runtime_error("Empty CLPI packet range: " + item.clip);
     seq.take(1);
-    if (seq.integer(1) != 1 || seq.integer(4) != 0 || seq.integer(1) != 1 || seq.integer(1) != item.stc)
-        throw std::runtime_error("Unsupported ATC/STC sequence in " + item.clip);
-    seq.take(2); // PCR PID
-    if (seq.integer(4) != 0) throw std::runtime_error("Unsupported STC packet offset in " + item.clip);
-    clip.start = seq.integer(4);
-    clip.end = seq.integer(4);
+    const auto atcs = seq.integer(1);
+    const auto packet_count = static_cast<uint32_t>(clip.expected_bytes / 192);
+    struct Sequence { unsigned id; uint32_t packet, end_packet, start, end; };
+    std::vector<Sequence> sequences;
+    for (unsigned a = 0; a < atcs; ++a) {
+        const auto atc_start = seq.integer(4);
+        const auto count = seq.integer(1), first_id = seq.integer(1);
+        if (!count || count + first_id > 256 || atc_start >= packet_count ||
+            (!sequences.empty() && atc_start <= sequences.back().packet))
+            throw std::runtime_error("Invalid CLPI ATC sequence");
+        if (!sequences.empty()) sequences.back().end_packet = atc_start;
+        for (unsigned n = 0; n < count; ++n) {
+            seq.take(2);
+            const auto packet = seq.integer(4), start = seq.integer(4), end = seq.integer(4);
+            if (packet < atc_start || packet >= packet_count || start >= end ||
+                (n && packet <= sequences.back().packet))
+                throw std::runtime_error("Invalid CLPI STC sequence");
+            if (n) sequences.back().end_packet = packet;
+            sequences.push_back({first_id+n,packet,packet_count,start,end});
+        }
+    }
+    unsigned matches = 0;
+    for (const auto& stc : sequences) {
+        if (stc.id != item.stc || item.in < stc.start || item.out > stc.end) continue;
+        ++matches;
+        clip.start = stc.start;
+        clip.end = stc.end;
+        clip.first_packet = stc.packet;
+        clip.end_packet = stc.end_packet;
+    }
+    if (matches != 1) throw std::runtime_error("Missing or ambiguous CLPI STC sequence in " + item.clip);
     if (item.in < clip.start || item.out > clip.end || item.out <= item.in)
         throw std::runtime_error("PlayItem outside CLPI presentation range: " + item.clip);
     return clip;
 }
+// CPI timestamps have 256-tick precision. Include the access point before IN and
+// stop at the first access point known to be at or beyond OUT, within this STC.
+std::pair<uint32_t,uint32_t> check_packet_range(const BdClip& clip, const BdItem& item) {
+    auto first = clip.first_packet, end = clip.end_packet;
+    if (item.in == clip.start && item.out == clip.end) return {first,end};
+    auto video = std::find_if(item.streams.begin(),item.streams.end(),[](const auto& t) {
+        return t.type==1 || t.type==2 || t.type==0x1b || t.type==0x24 || t.type==0xea;
+    });
+    if (video == item.streams.end()) throw std::runtime_error("No main video for CLPI entry-point lookup");
+    const auto bytes = metadata(clip.clpi);
+    Fields file{bytes};
+    file.take(16);
+    auto cpi = at(bytes,file.integer(4)).section(4);
+    if (cpi.integer(2) % 16 != 1) throw std::runtime_error("Unsupported CLPI entry-point map");
+    const auto map = cpi.data;
+    cpi.take(1);
+    const auto count = cpi.integer(1);
+    for (unsigned k=0; k<count; ++k) {
+        Bits entry(cpi.take(12),"Truncated CLPI entry-point map");
+        if (entry.get(16) != video->pid) continue;
+        entry.skip(14);
+        const auto nc = entry.get(16), nf = entry.get(18);
+        auto table = at(map,entry.get(32));
+        const auto body = table.data;
+        const auto fine_offset = table.integer(4);
+        if (!nc || !nf || fine_offset < 4+8*nc) throw std::runtime_error("Invalid CLPI entry-point array");
+        auto coarse = table.take(8*nc);
+        auto fine = at(body,fine_offset).take(4*nf);
+        uint32_t prev_packet = 0, prev_pts = 0;
+        bool found = false;
+        for (unsigned i=0; i<nc; ++i) {
+            Fields record{coarse.subspan(8*i)};
+            const auto c = record.integer(4), base = record.integer(4);
+            const auto from = c >> 14, to = i+1<nc ? record.integer(4)>>14 : nf;
+            if ((!i && from) || from>=to || to>nf) throw std::runtime_error("Invalid CLPI coarse entry");
+            Fields entries{fine.subspan(4*from)};
+            for (auto n=from; n<to; ++n) {
+                const auto f = entries.integer(4);
+                const auto packet = (base & ~0x1ffffu) | (f & 0x1ffff);
+                if (packet < clip.first_packet || packet >= clip.end_packet) continue;
+                const auto pts = ((c & 0x3ffe)<<18) | (((f>>17)&0x7ff)<<8);
+                if (found && (packet < prev_packet || pts < prev_pts)) throw std::runtime_error("Unordered CLPI entry points");
+                found = true;
+                prev_packet = packet;
+                prev_pts = pts;
+                if (item.in != clip.start && uint64_t(pts)+255 <= item.in) first = packet;
+                if (item.out != clip.end && pts >= item.out) { end = packet; break; }
+            }
+            if (end != clip.end_packet) break;
+        }
+        if (!found || first >= end) throw std::runtime_error("No usable CLPI entry points in selected STC");
+        return {first,end};
+    }
+    throw std::runtime_error("Missing CLPI entry-point map for main video");
+}
+
 }

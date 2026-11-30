@@ -36,8 +36,10 @@ struct BdClip {
     std::filesystem::path stream, clpi;
     uint32_t start, end;
     uint64_t expected_bytes;
+    uint32_t first_packet = 0, end_packet = 0;
 };
 BdClip resolve_clip(const std::filesystem::path& playlist, const BdItem& item);
+std::pair<uint32_t,uint32_t> check_packet_range(const BdClip& clip, const BdItem& item);
 class ElementaryWriter;
 struct BdSelection {
     size_t slot;

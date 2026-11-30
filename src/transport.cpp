@@ -147,8 +147,9 @@ bool Demuxer::read(const InputFiles& files, const ReadLimits& limits) {
     constexpr size_t block_size = 1024 * 1024;
     std::vector<uint8_t> buffer(block_size + 2048);
     size_t remaining = 0;
-    uint64_t base = 0;
+    uint64_t base = files.origin();
     bool eof = false, lost_sync = false;
+    bool reported_sync_loss = false;
     while (!eof) {
         if (bytes_read_ >= limits.bytes || (bytes_read_ && limits.stop && limits.stop())) return false;
         const auto request = static_cast<size_t>(std::min<uint64_t>(block_size, limits.bytes - bytes_read_));
@@ -186,7 +187,8 @@ bool Demuxer::read(const InputFiles& files, const ReadLimits& limits) {
             }
             if (pos && options_.check) {
                 const bool loss = options_.disc_clip || pos >= static_cast<size_t>(packet_size_);
-                options_.check->event(loss ? "TS_SYNC_LOSS" : "TS_LEADING_BYTES", 0, -1, loss);
+                if (base + pos > options_.check->report_from())
+                    options_.check->event(loss ? "TS_SYNC_LOSS" : "TS_LEADING_BYTES", std::max(base, options_.check->report_from()), -1, loss);
             }
             else if (pos) warning_("Skipped leading bytes before TS synchronization");
         }
@@ -200,14 +202,22 @@ bool Demuxer::read(const InputFiles& files, const ReadLimits& limits) {
                 if (!lost_sync) {
                     allow_preroll_ = false;
                     if (options_.check) {
-                        options_.check->event("TS_SYNC_LOSS", base + pos);
+                        reported_sync_loss = base + pos >= options_.check->report_from();
+                        if (reported_sync_loss) options_.check->event("TS_SYNC_LOSS", base + pos);
                         options_.check->reset();
                     } else warning_("TS synchronization lost at byte " + std::to_string(base + pos));
                     for (auto& [pid, a] : assembly_) { reset_media(pid); a.clear(); a.cc = -1; }
                     lost_sync = true;
                 }
                 if (pos + 5 * stride > size && !eof) break;
-                if (!sync_run(ahead, stride)) { ++pos; continue; }
+                if (!sync_run(ahead, stride)) {
+                    if (options_.check && !reported_sync_loss && base + pos >= options_.check->report_from()) {
+                        options_.check->event("TS_SYNC_LOSS", base + pos);
+                        reported_sync_loss = true;
+                    }
+                    ++pos;
+                    continue;
+                }
                 lost_sync = false;
             }
             std::optional<uint32_t> arrival;

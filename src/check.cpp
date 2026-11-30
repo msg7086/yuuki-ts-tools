@@ -17,6 +17,7 @@ bool valid_adaptation(Bytes field) {
 }
 }
 void StreamCheck::event(const char* name, uint64_t offset, int pid, bool error) {
+    if (offset < report_from_) return;
     if (error) ++errors_;
     if (++counts_[name] <= 12) {
         if (!heading_.empty()) { log_ << heading_ << '\n'; heading_.clear(); }

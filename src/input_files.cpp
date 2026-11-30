@@ -9,6 +9,11 @@ namespace fs = std::filesystem;
 
 InputFiles::InputFiles(const fs::path& path) : paths_{path} {}
 
+InputFiles::InputFiles(const fs::path& path, uint64_t begin, uint64_t end)
+    : paths_{path}, begin_(begin), end_(end) {
+    if (begin > end) throw std::runtime_error("Invalid input byte interval");
+}
+
 InputFiles::InputFiles(std::vector<fs::path> paths) : paths_(std::move(paths)) {
     if (paths_.empty()) throw std::runtime_error("Missing input");
     uint64_t end = 0;
@@ -39,9 +44,11 @@ size_t InputReader::read(std::span<uint8_t> dest) {
         const auto& path = files_.paths_[part_];
         if (!file_.is_open()) {
             file_.open(path, std::ios::binary);
+            if (files_.begin_) file_.seekg(static_cast<std::streamoff>(files_.begin_));
             if (!file_) throw std::runtime_error("Cannot open input file: " + utf8(path));
         }
-        file_.read(reinterpret_cast<char*>(dest.data()), static_cast<std::streamsize>(dest.size()));
+        const auto request = std::min<uint64_t>(dest.size(), files_.end_ - files_.begin_ - offset_);
+        file_.read(reinterpret_cast<char*>(dest.data()), static_cast<std::streamsize>(request));
         const size_t got = static_cast<size_t>(file_.gcount());
         if (file_.bad() || (file_.fail() && !file_.eof())) throw std::runtime_error("Input read failed: " + utf8(path));
         offset_ += got;
@@ -49,7 +56,7 @@ size_t InputReader::read(std::span<uint8_t> dest) {
             throw std::runtime_error("Input size changed during scan: " + utf8(path));
         dest = dest.subspan(got);
         total += got;
-        if (file_.eof()) {
+        if (file_.eof() || offset_ == files_.end_ - files_.begin_) {
             file_.close();
             ++part_;
         }

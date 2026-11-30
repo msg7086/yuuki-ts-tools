@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <tuple>
 
 namespace ts_tools {
 namespace {
@@ -191,7 +192,7 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
         options.disc_clip = true;
         options.initial_ts_av = item.streams;
         Demuxer reader(options, warn, {}, &media);
-        reader.read(clip.stream);
+        reader.read(InputFiles(clip.stream, uint64_t(clip.first_packet)*192, uint64_t(clip.end_packet)*192));
         if (!reader.has_pmt()) throw std::runtime_error("Missing Blu-ray PMT in " + item.clip);
         for (const auto& s : selected) {
             if (s.kind != 's' && s.writer->bytes_written() == start_bytes.at(s.writer))
@@ -203,15 +204,13 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
 
 bool check_playlist(const BdPlaylist& pl, std::ostream& out, std::ostream& log) {
     if (!pl.limitation.empty()) throw std::runtime_error("Unsupported playlist check: " + pl.limitation);
-    if (pl.has_auxiliary) throw std::runtime_error("Playlist check does not cover subpaths or auxiliary streams");
-    std::set<std::string> checked;
+    std::set<std::tuple<std::string,uint32_t,uint32_t>> checked;
     bool damaged = false;
     for (size_t i = 0; i < pl.items.size(); ++i) {
         const auto& item = pl.items[i];
         const auto clip = resolve_clip(pl.path, item);
-        if (item.in != clip.start || item.out != clip.end)
-            throw std::runtime_error("Playlist check requires full-clip PlayItems: " + item.clip);
-        if (!checked.insert(item.clip).second) continue;
+        const auto [first,end] = check_packet_range(clip,item);
+        if (!checked.emplace(item.clip,first,end).second) continue;
         const auto heading = "PlayItem " + std::to_string(i + 1) + " (" + item.clip + ".m2ts)";
         StreamCheck report(log, heading);
         const auto size = std::filesystem::file_size(clip.stream);
@@ -221,9 +220,20 @@ bool check_playlist(const BdPlaylist& pl, std::ostream& out, std::ostream& log) 
         options.check = &report;
         options.disc_clip = true;
         Demuxer reader(options, {}, {});
-        if (size >= 384) reader.read(clip.stream);
-        if (!reader.has_pmt()) report.event("BDMV_MISSING_PMT", 0);
-        out << heading << "  ";
+        const uint64_t start_byte = uint64_t(first)*192;
+        const uint64_t end_byte = std::min<uint64_t>(size,uint64_t(end)*192);
+        // Warm up PAT/PMT and packet continuity just before an internal access point.
+        const auto warm = std::max(clip.first_packet, first > 8192 ? first-8192 : 0u);
+        if (end_byte <= start_byte) {
+            out << heading << "  main clip window missing  ";
+            damaged |= report.summary(out);
+            continue;
+        }
+        report.begin_at(start_byte);
+        if (end_byte >= uint64_t(warm)*192 + 384)
+            reader.read(InputFiles(clip.stream, uint64_t(warm)*192,end_byte));
+        if (!reader.has_pmt()) report.event("BDMV_MISSING_PMT", start_byte);
+        out << heading << "  main clip bytes [" << start_byte << ", " << end_byte << ")  ";
         damaged |= report.summary(out);
     }
     return damaged;

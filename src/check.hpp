@@ -10,6 +10,8 @@ public:
         : log_(log), heading_(std::move(heading)), files_(files) {}
     void packet(Demuxer& reader, Bytes packet, uint64_t offset);
     void reset();
+    uint64_t report_from() const { return report_from_; }
+    void begin_at(uint64_t offset) { report_from_ = offset; }
     void event(const char* name, uint64_t offset, int pid = -1, bool error = true);
     bool summary(std::ostream& out) const;
 private:
@@ -20,6 +22,7 @@ private:
     };
     std::map<uint16_t, State> pids_;
     std::map<std::string, uint64_t> counts_;
+    uint64_t report_from_ = 0;
     uint64_t errors_ = 0;
     std::ostream& log_;
     std::string heading_;

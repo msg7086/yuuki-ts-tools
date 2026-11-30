@@ -37,7 +37,7 @@ available extensions. MPEG-2/HEVC + ADTS AAC uses delay compensation.
 --list (default) probes up to 16 MiB or 1 second of a recording, whichever comes first.
 --scan reads the whole recording to list late tracks and AAC configuration changes.
 --demux extracts the first video and all supported audio and subtitle tracks.
---check scans all TS/M2TS PIDs or MMTS packet IDs, including full-clip Blu-ray titles.
+--check scans all TS/M2TS PIDs or MMTS packet IDs, including main-clip access-point windows of Blu-ray titles.
 --analyze-delay reports AAC timing without extracting files.
 --video N selects the reference video. --audio N selects an audio track for analysis.
 --keep-delay keeps complete AAC frames and marks each output with its delay.
@@ -356,7 +356,7 @@ bool run_playlist(const fs::path& path, std::vector<Request> requests, bool auto
             const auto clip = resolve_clip(path, pl.items.front());
             TransportOptions probe_options;
             probe_options.disc_clip = true;
-            const auto sample = scan_catalog(clip.stream, probe_options, CatalogMode::quick, [](const auto&){});
+            const auto sample = scan_catalog(InputFiles(clip.stream,uint64_t(clip.first_packet)*192,uint64_t(clip.end_packet)*192), probe_options, CatalogMode::quick, [](const auto&){});
             for (auto& t : tracks) {
                 auto match = std::find_if(sample.tracks.begin(), sample.tracks.end(), [&](const Track& p) {
                     return p.info.pid == t.info.pid && p.info.type == t.info.type;
