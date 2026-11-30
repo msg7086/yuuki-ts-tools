@@ -1,8 +1,10 @@
 #include "bdmv.hpp"
 #include "elementary.hpp"
 #include "cli_io.hpp"
+#include "check.hpp"
 
 #include <algorithm>
+#include <sstream>
 #include <stdexcept>
 
 namespace ts_tools {
@@ -135,6 +137,8 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
         const int64_t midpoint90 = int64_t(item.in) + item.out;
         title_time += item.out - item.in;
         const auto clip = resolve_clip(pl.path, item);
+        if (std::filesystem::file_size(clip.stream) != clip.expected_bytes)
+            throw std::runtime_error("M2TS length does not match CLPI: " + item.clip);
         std::map<uint16_t, std::vector<const BdSelection*>> routes;
         std::map<uint16_t, const StreamInfo*> streams;
         std::map<uint16_t, Cut> cuts;
@@ -186,5 +190,34 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
                 throw std::runtime_error("Selected A/V track has no units in PlayItem " + item.clip);
         }
     }
+}
+
+bool check_playlist(const BdPlaylist& pl, std::ostream& out, std::ostream& log) {
+    if (!pl.limitation.empty()) throw std::runtime_error("Unsupported playlist check: " + pl.limitation);
+    std::set<std::string> checked;
+    bool damaged = false;
+    for (size_t i = 0; i < pl.items.size(); ++i) {
+        const auto& item = pl.items[i];
+        const auto clip = resolve_clip(pl.path, item);
+        if (item.in != clip.start || item.out != clip.end)
+            throw std::runtime_error("Playlist check requires full-clip PlayItems: " + item.clip);
+        if (!checked.insert(item.clip).second) continue;
+        std::ostringstream events;
+        StreamCheck report(events);
+        const auto size = std::filesystem::file_size(clip.stream);
+        if (size != clip.expected_bytes) report.event("BDMV_CLIP_LENGTH", std::min<uint64_t>(size, clip.expected_bytes));
+        TransportOptions options;
+        options.packet_size = 192;
+        options.check = &report;
+        options.disc_clip = true;
+        Demuxer reader(options, {}, {});
+        if (size >= 384) reader.read(clip.stream);
+        if (!reader.has_pmt()) report.event("BDMV_MISSING_PMT", 0);
+        const auto heading = "PlayItem " + std::to_string(i + 1) + " (" + item.clip + ".m2ts)";
+        if (!events.str().empty()) log << heading << '\n' << events.str();
+        out << heading << "  ";
+        damaged |= report.summary(out);
+    }
+    return damaged;
 }
 }

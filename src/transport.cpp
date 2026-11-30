@@ -136,9 +136,15 @@ void Demuxer::read(const std::filesystem::path& path, uint64_t probe_limit) {
                 }
                 if (packet_size_) break;
             }
-            if (!packet_size_) throw std::runtime_error("No TS/M2TS/MMTS synchronization found in first input block");
+            if (!packet_size_) {
+                if (!options_.disc_clip || !options_.check)
+                    throw std::runtime_error("No TS/M2TS/MMTS synchronization found in first input block");
+                // CLPI supplies the packet stride even if the first block is unreadable as TS.
+                packet_size_ = 192;
+                pos = 0;
+            }
             if (pos && options_.check) {
-                const bool loss = pos >= static_cast<size_t>(packet_size_);
+                const bool loss = options_.disc_clip || pos >= static_cast<size_t>(packet_size_);
                 options_.check->event(loss ? "TS_SYNC_LOSS" : "TS_LEADING_BYTES", 0, -1, loss);
             }
             else if (pos) warning_("Skipped leading bytes before TS synchronization");
@@ -178,7 +184,7 @@ void Demuxer::read(const std::filesystem::path& path, uint64_t probe_limit) {
         if (remaining) std::memmove(buffer.data(), buffer.data() + pos, remaining);
         base += pos;
     }
-    if (remaining && options_.check) options_.check->event("TS_TRAILING_BYTES", base, -1, false);
+    if (remaining && options_.check) options_.check->event("TS_TRAILING_BYTES", base, -1, options_.disc_clip);
     else if (remaining) warning_("Incomplete trailing TS packet ignored");
     for (auto& [pid, a] : assembly_) {
         if (!a.collecting || a.data.empty()) continue;
@@ -306,12 +312,21 @@ void Demuxer::check_routes() {
     next[0] = Kind::section;
     for (const auto& [pid, program] : checked_pmts_) {
         next[pid] = Kind::section;
-        for (const auto& s : program.streams)
-            if (is_video(s.type) || is_audio(s.type) || s.type == 6 || s.type == 0x90)
+        for (const auto& s : program.streams) {
+            const bool bd_pes = options_.disc_clip && ((s.type >= 0x80 && s.type <= 0x86) ||
+                s.type == 0x91 || s.type == 0x92 || s.type == 0xa1 || s.type == 0xa2 || s.type == 0xea);
+            if (is_video(s.type) || is_audio(s.type) || s.type == 6 || s.type == 0x90 || bd_pes)
                 next[s.pid] = Kind::av;
+        }
     }
     for (auto& [pid, a] : assembly_) if (next[pid] != kinds_[pid]) a.clear();
     kinds_ = next;
+}
+
+bool Demuxer::has_pmt() const {
+    if (!options_.check) return pmt_version_ >= 0;
+    return std::any_of(checked_pmts_.begin(), checked_pmts_.end(),
+                       [](const auto& p){ return p.second.version >= 0; });
 }
 
 void Demuxer::check_pat(Bytes b) {

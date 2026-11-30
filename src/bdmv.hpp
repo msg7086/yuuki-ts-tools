@@ -1,6 +1,7 @@
 #pragma once
 
 #include "transport.hpp"
+#include <iosfwd>
 
 namespace ts_tools {
 struct BdItem {
@@ -32,6 +33,7 @@ std::string bd_chapter_text(const BdPlaylist& playlist);
 struct BdClip {
     std::filesystem::path stream, clpi;
     uint32_t start, end;
+    uint64_t expected_bytes;
 };
 BdClip resolve_clip(const std::filesystem::path& playlist, const BdItem& item);
 class ElementaryWriter;
@@ -41,4 +43,5 @@ struct BdSelection {
     ElementaryWriter* writer;
 };
 void demux_playlist(const BdPlaylist& playlist, const std::vector<BdSelection>& selected, const Warning& warn);
+bool check_playlist(const BdPlaylist& playlist, std::ostream& out, std::ostream& log);
 }

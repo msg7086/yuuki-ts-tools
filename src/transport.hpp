@@ -82,7 +82,7 @@ public:
     [[nodiscard]] uint64_t packets_read() const { return packets_read_; }
     [[nodiscard]] int packet_size() const { return packet_size_; }
     [[nodiscard]] unsigned segment() const { return segment_; }
-    [[nodiscard]] bool has_pmt() const { return pmt_version_ >= 0; }
+    [[nodiscard]] bool has_pmt() const;
     [[nodiscard]] const std::vector<StreamInfo>& initial_ts_av() const { return initial_ts_av_; }
     [[nodiscard]] const std::set<uint16_t>& services() const { return services_; }
 

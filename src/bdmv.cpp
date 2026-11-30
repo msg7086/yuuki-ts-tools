@@ -224,16 +224,15 @@ BdClip resolve_clip(const fs::path& playlist, const BdItem& item) {
         if (!fs::is_regular_file(p)) throw std::runtime_error("Missing clip file: " + utf8(p));
         return p;
     };
-    BdClip clip{disc_file("STREAM", ".m2ts", ".M2TS"), disc_file("CLIPINF", ".clpi", ".CLPI"), 0, 0};
+    BdClip clip{disc_file("STREAM", ".m2ts", ".M2TS"), disc_file("CLIPINF", ".clpi", ".CLPI"), 0, 0, 0};
     const auto bytes = metadata(clip.clpi);
     Fields f{bytes};
     header(f, "HDMV");
     auto seq = at(bytes, f.integer(4)).section(4);
     auto info = at(bytes, 40).section(4);
     info.take(12);
-    const uint64_t packets = info.integer(4);
-    if (!packets || fs::file_size(clip.stream) != packets * 192)
-        throw std::runtime_error("M2TS length does not match CLPI: " + item.clip);
+    clip.expected_bytes = uint64_t(info.integer(4)) * 192;
+    if (!clip.expected_bytes) throw std::runtime_error("Empty CLPI packet range: " + item.clip);
     seq.take(1);
     if (seq.integer(1) != 1 || seq.integer(4) != 0 || seq.integer(1) != 1 || seq.integer(1) != item.stc)
         throw std::runtime_error("Unsupported ATC/STC sequence in " + item.clip);

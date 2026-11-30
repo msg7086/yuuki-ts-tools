@@ -16,19 +16,20 @@ using namespace ts_tools;
 namespace {
 constexpr auto help = R"help(tst - list or extract tracks from transport streams and Blu-ray playlists
 
-Usage: tst [--service NUMBER] INPUT [--list | --demux | SELECTOR OUTPUT ...]
+Usage: tst [--service NUMBER] INPUT [TITLE] [--check] [--list | --demux | SELECTOR OUTPUT ...]
   tst recording.ts
   tst recording.ts v: video.m2v a2: commentary.aac
   tst recording.mmts v1:video.hevc a:audio.loas
   tst Movie/BDMV
   tst Movie/BDMV "1)"
+  tst Movie/BDMV "1)" --check
   tst Movie/BDMV/PLAYLIST/00800.mpls 1: chapters.txt
 
 Selectors: 1:, 2:, ... in listing order, or v:, a:, s: and v2:, a2:, s2:, ...
 The output extension selects the elementary stream format. List tracks to see
 available extensions. MPEG-2/HEVC + ADTS AAC uses delay compensation.
 --demux extracts the first video and all supported audio and subtitle tracks.
---check scans all TS/M2TS PIDs or MMTS packet IDs, alone or with extraction.
+--check scans all TS/M2TS PIDs or MMTS packet IDs, including full-clip Blu-ray titles.
 --analyze-delay reports AAC timing without extracting files.
 --video N selects the reference video. --audio N selects an audio track for analysis.
 --keep-delay keeps complete AAC frames and marks each output with its delay.
@@ -299,10 +300,13 @@ void publish_outputs(Outputs& outputs, bool automatic, const Warning& warn) {
     }
 }
 
-void run_playlist(const fs::path& path, std::vector<Request> requests, bool automatic, const Warning& warn) {
+bool run_playlist(const fs::path& path, std::vector<Request> requests, bool automatic, bool check, bool list,
+                  const Warning& warn) {
     const auto pl = read_playlist(path);
     std::cout << utf8(path.filename()) << "  " << bd_timestamp(pl.duration) << "  "
               << pl.items.size() << " PlayItems\n";
+    const bool damaged = check && check_playlist(pl, std::cout, std::cerr);
+    if (check && !list && !automatic && requests.empty()) return damaged;
     std::vector<Track> tracks;
     if (!pl.chapters.empty())
         tracks.push_back({{}, {'c', "Chapters", ".txt"}, 1, 1, std::to_string(pl.chapters.size())});
@@ -317,7 +321,7 @@ void run_playlist(const fs::path& path, std::vector<Request> requests, bool auto
                       << ") STC " << unsigned(it.stc) << " connection " << unsigned(it.connection) << '\n';
         if (!pl.limitation.empty()) std::cout << "Unsupported media extraction: " << pl.limitation << '\n';
         list_tracks(tracks);
-        return;
+        return damaged;
     }
     auto plans = plan_outputs(path, tracks, std::move(requests), automatic, true);
     Outputs outputs;
@@ -340,6 +344,7 @@ void run_playlist(const fs::path& path, std::vector<Request> requests, bool auto
     if (audio) std::cout << "Playlist audio uses native frame timing\n";
     if (!selected.empty()) demux_playlist(pl, selected, warn);
     publish_outputs(outputs, automatic, warn);
+    return damaged;
 }
 
 int run(const std::vector<std::string>& args) {
@@ -374,8 +379,8 @@ int run(const std::vector<std::string>& args) {
     fs::path input = path_from_utf8(positional[0]);
     const bool disc = fs::is_directory(input);
     const bool playlist = disc || is_mpls(input);
-    if (playlist && (options.service || check || analyze || keep || video || audio))
-        throw std::runtime_error("Service, integrity check and delay options require a transport stream file");
+    if (playlist && (options.service || analyze || keep || video || audio))
+        throw std::runtime_error("Service and delay options require a transport stream file");
     size_t first_selector = 1;
     if (disc) {
         bool skipped = false;
@@ -383,7 +388,7 @@ int run(const std::vector<std::string>& args) {
             skipped = true;
             std::cerr << "warning: " << message << '\n';
         });
-        if (positional.size() == 1 && !automatic) {
+        if (positional.size() == 1 && !automatic && !check) {
             for (size_t i = 0; i < titles.size(); ++i) {
                 const auto& t = titles[i];
                 std::cout << i + 1 << ") " << utf8(t.path.filename()) << "  " << bd_timestamp(t.duration)
@@ -423,8 +428,8 @@ int run(const std::vector<std::string>& args) {
         else if (warnings == 17) std::cerr << "warning: further messages suppressed\n";
     };
     if (playlist) {
-        run_playlist(input, std::move(requests), automatic, warn);
-        return warnings ? 2 : 0;
+        const bool damaged = run_playlist(input, std::move(requests), automatic, check, list, warn);
+        return damaged || warnings ? 2 : 0;
     }
     const bool extracting = automatic || !requests.empty();
     if (analyze && (extracting || list)) throw std::runtime_error("--analyze-delay is a standalone analysis");
