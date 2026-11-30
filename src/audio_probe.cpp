@@ -41,7 +41,10 @@ std::optional<AudioHeader> dts_core_header(Bytes f) {
     const unsigned samples = 32 * (1 + bits.get(7)), size = 1 + bits.get(14), mode = bits.get(6);
     constexpr unsigned rates[]{0,8000,16000,32000,0,0,11025,22050,44100,0,0,12000,24000,48000,96000,192000};
     const unsigned rate = rates[bits.get(4)];
-    bits.skip(5+5+3+1+1);
+    bits.skip(5+5);
+    const auto extension_type = bits.get(3);
+    const unsigned extension = bits.get(1) ? 1 + extension_type : 0;
+    bits.skip(1);
     const unsigned lfe = bits.get(2);
     bits.skip(1);
     if (crc) { if (f.size() < 16) return {}; bits.skip(16); }
@@ -50,7 +53,7 @@ std::optional<AudioHeader> dts_core_header(Bytes f) {
     const unsigned depth = depths[bits.get(3)];
     constexpr unsigned channels[]{1,2,2,2,2,3,3,4,4,5,6,6,6,7,8,8};
     if (size < 96 || !rate || mode >= std::size(channels) || lfe == 3) return {};
-    return AudioHeader{size,rate,channels[mode]+unsigned(lfe!=0),unsigned(lfe!=0),depth,samples,mode,0};
+    return AudioHeader{size,rate,channels[mode]+unsigned(lfe!=0),unsigned(lfe!=0),depth,samples,mode,extension};
 }
 
 namespace {
@@ -114,7 +117,7 @@ std::string disc_audio_properties(uint8_t type, Bytes f) {
         if (auto h=ac3_header(f)) return describe(h->rate,h->channels,h->lfe);
     }
     if (type == 0x82) {
-        if (auto h=dts_core_header(f)) return describe(h->rate,h->channels,h->lfe,h->depth);
+        if (auto h=dts_core_header(f)) return describe(h->rate,h->channels,h->lfe,h->depth) + (h->version ? " (DTS core)" : "");
     }
     if (type == 0x85 || type == 0x86) {
         try { return dts_hd(f); } catch (const std::runtime_error&) { return {}; }

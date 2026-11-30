@@ -18,7 +18,7 @@ namespace {
 constexpr auto help = R"help(tst - list or extract tracks from transport streams and Blu-ray playlists
 
 Usage: tst [--service NUMBER] INPUT [TITLE] [--check] [--list | --scan | --demux | SELECTOR OUTPUT ...]
-       tst ADTS_PART+ADTS_PART[+...] OUTPUT.aac
+       tst AUDIO_PART+AUDIO_PART[+...] OUTPUT.{aac,loas,ac3,dts}
 
   tst recording.ts
   tst recording.ts v: video.m2v a2: commentary.aac
@@ -428,8 +428,8 @@ bool is_raw_destination(const InputFiles& files, const std::string& arg) {
     // On Windows, a:name can be either a drive-relative path or a compact audio selector.
     if (path_from_utf8(arg).has_root_name()) {
         InputReader input(files);
-        std::array<uint8_t, 7> bytes;
-        return adts_header(Bytes(bytes).first(input.read(bytes))).has_value();
+        std::array<uint8_t, 16> bytes;
+        return raw_sync(Bytes(bytes).first(input.read(bytes)));
     }
     return false;
 }
@@ -502,16 +502,16 @@ int run(const std::vector<std::string>& args) {
     const InputFiles files(std::move(members));
     if (files.joined() && positional.size() == first_selector + 1 && is_raw_destination(files, positional.back())) {
         if (automatic || list || scan || check || analyze || keep || !split || video || audio || options.service)
-            throw std::runtime_error("Raw AAC join takes input parts and an output path without track or transport options");
+            throw std::runtime_error("Raw audio join takes input parts and an output path without track or transport options");
         const auto path = path_from_utf8(positional.back());
         const auto ext = output_extension(path);
-        if (ext != ".aac")
+        if (ext != ".aac" && ext != ".loas" && ext != ".ac3" && ext != ".dts")
             throw std::runtime_error("Unsupported raw join output extension: " +
-                (ext.empty() ? "(none)" : ext) + ". Supported extensions: .aac");
+                (ext.empty() ? "(none)" : ext) + ". Supported extensions: .aac .loas .ac3 .dts");
         if (files.contains(path) || fs::is_directory(path))
             throw std::runtime_error("Invalid output destination: " + utf8(path));
         OutputFile output(path);
-        const auto bytes = join_adts(files, output.stream);
+        const auto bytes = join_raw(files, ext, output.stream);
         output.commit();
         std::cout << utf8(path) << " (" << bytes << " bytes)\n";
         return 0;

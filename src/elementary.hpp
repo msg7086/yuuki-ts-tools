@@ -19,6 +19,8 @@ struct AdtsHeader {
     unsigned length, rate, channels, samples, profile;
 };
 std::optional<AdtsHeader> adts_header(Bytes data);
+bool raw_sync(Bytes bytes);
+uint64_t join_raw(const InputFiles& files, std::string_view ext, std::ostream& out);
 uint64_t join_adts(const InputFiles& files, std::ostream& out);
 std::string stream_properties(const StreamInfo& info, Bytes data);
 std::vector<std::string_view> suffixes(Format format);
