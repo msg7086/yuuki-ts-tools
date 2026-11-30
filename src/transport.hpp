@@ -79,7 +79,8 @@ class Demuxer {
 public:
     Demuxer(TransportOptions options, Warning warning,
             std::function<void(const CaptionPacket&)> on_caption, ElementaryConsumer* media = nullptr);
-    void read(const InputFiles& files, const ReadLimits& limits = {});
+    // Returns true when the reader reached EOF, false when a probe limit stopped it.
+    bool read(const InputFiles& files, const ReadLimits& limits = {});
     [[nodiscard]] const std::vector<StreamInfo>& streams() const { return streams_; }
     [[nodiscard]] std::optional<uint16_t> service() const { return service_; }
     [[nodiscard]] std::optional<Time> end_time() const { return end_time_; }
@@ -91,6 +92,8 @@ public:
     [[nodiscard]] bool has_pmt() const;
     [[nodiscard]] const std::vector<StreamInfo>& initial_ts_av() const { return initial_ts_av_; }
     [[nodiscard]] const std::set<uint16_t>& services() const { return services_; }
+    // Already-buffered payload of a PES still open at a read limit, for header inspection.
+    [[nodiscard]] Bytes pending_pes_payload(uint16_t pid) const;
 
 private:
     friend class StreamCheck;

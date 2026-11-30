@@ -106,7 +106,7 @@ Demuxer::Demuxer(TransportOptions options, Warning warning,
     if (options_.pid && *options_.pid < kinds_.size()) kinds_[*options_.pid] = Kind::caption;
 }
 
-void Demuxer::read(const InputFiles& files, const ReadLimits& limits) {
+bool Demuxer::read(const InputFiles& files, const ReadLimits& limits) {
     InputReader input(files);
     joined_ = files.joined();
     constexpr size_t block_size = 1024 * 1024;
@@ -115,7 +115,7 @@ void Demuxer::read(const InputFiles& files, const ReadLimits& limits) {
     uint64_t base = 0;
     bool eof = false, lost_sync = false;
     while (!eof) {
-        if (bytes_read_ >= limits.bytes || (bytes_read_ && limits.stop && limits.stop())) return;
+        if (bytes_read_ >= limits.bytes || (bytes_read_ && limits.stop && limits.stop())) return false;
         const auto request = static_cast<size_t>(std::min<uint64_t>(block_size, limits.bytes - bytes_read_));
         const size_t count = input.read({buffer.data() + remaining, request});
         eof = input.eof();
@@ -132,7 +132,7 @@ void Demuxer::read(const InputFiles& files, const ReadLimits& limits) {
                 services_ = std::move(result.services);
                 origin_ = result.origin; end_time_ = result.end;
                 bytes_read_ = result.bytes; packets_read_ = result.packets;
-                return;
+                return input.eof();
             }
             if (options_.pid && *options_.pid > 8190) throw std::runtime_error("TS PID must be at most 8190");
             for (; pos + 2 * 188 <= size; ++pos) {
@@ -198,6 +198,16 @@ void Demuxer::read(const InputFiles& files, const ReadLimits& limits) {
         } else if (kinds_[pid] != Kind::av && a.expected && *a.expected == 0) emit_pes(pid, a);
         else warning_("Incomplete trailing unit on PID " + std::to_string(pid) + " ignored");
     }
+    return true;
+}
+
+Bytes Demuxer::pending_pes_payload(uint16_t pid) const {
+    const auto it = assembly_.find(pid);
+    if (it == assembly_.end() || kinds_[pid] != Kind::elementary || !it->second.collecting) return {};
+    const Bytes b = it->second.data;
+    if (b.size() < 9 || !has_pes_header(b[3]) || (b[6] & 0xc0) != 0x80) return {};
+    const size_t header = 9 + b[8];
+    return header < b.size() ? b.subspan(header) : Bytes{};
 }
 
 void Demuxer::discontinuity() {

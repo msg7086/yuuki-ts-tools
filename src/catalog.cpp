@@ -1,4 +1,5 @@
 #include "catalog.hpp"
+#include "video_probe.hpp"
 #include <algorithm>
 #include <chrono>
 #include <iostream>
@@ -33,6 +34,7 @@ struct TrackProbe {
     std::map<char, unsigned> counts;
     std::map<uint16_t, size_t> probing;
     std::map<size_t, std::unique_ptr<ElementaryWriter>> audio;
+    std::map<size_t, VideoProbe> video;
 
     TrackProbe(CatalogMode mode, const Warning& warn) : mode(mode), warn(warn) {}
 
@@ -70,6 +72,10 @@ struct TrackProbe {
                 if (mode == CatalogMode::quick && !it->properties.empty()) continue;
                 probing.emplace(info.pid, index);
                 configure_audio(index);
+            } else if (mode != CatalogMode::inventory && it->properties.empty() &&
+                       (it->format.suffix == ".h264" || it->format.suffix == ".hevc")) {
+                probing.emplace(info.pid, index);
+                video.try_emplace(index, it->format.suffix == ".hevc", it->format.framing == Framing::nal_lengths);
             } else if (info.asset_type.empty() && ((info.type == 6 && it->format.kind == '?') ||
                        ((info.type == 2 || info.type == 15) && it->properties.empty()))) {
                 probing.emplace(info.pid, index);
@@ -78,11 +84,16 @@ struct TrackProbe {
     }
 
     void unit(uint16_t pid, Bytes bytes, std::optional<Time> pts) {
-        const size_t index = probing.at(pid);
+        // A single aggregate MMTS packet may deliver more units after this track is identified.
+        const auto selected = probing.find(pid);
+        if (selected == probing.end()) return;
+        const size_t index = selected->second;
         auto& track = tracks[index];
         if (const auto it = audio.find(index); it != audio.end()) {
             it->second->write(bytes, pts);
             if (mode == CatalogMode::scan) return;
+        } else if (auto v = video.find(index); v != video.end()) {
+            track.properties = v->second.read(bytes);
         } else if (track.format.kind != '?') {
             track.properties = stream_properties(track.info, bytes);
         } else {
@@ -95,11 +106,12 @@ struct TrackProbe {
     void reset(uint16_t pid) {
         auto it = probing.find(pid);
         if (it != probing.end() && audio.contains(it->second)) audio.at(it->second)->reset();
+        if (it != probing.end() && video.contains(it->second)) video.at(it->second).reset();
     }
     bool ready() const {
-        // Opportunistically identify private PES, but don't wait for sparse subtitle packets.
+        // Sparse private streams and infrequent video parameter sets do not extend a quick probe.
         return !tracks.empty() && std::none_of(probing.begin(), probing.end(), [&](const auto& entry) {
-            return tracks[entry.second].format.kind != '?';
+            return tracks[entry.second].format.kind != '?' && !video.contains(entry.second);
         });
     }
 };
@@ -133,7 +145,7 @@ Catalog scan_catalog(const InputFiles& input, TransportOptions options, CatalogM
             return probe.ready() || std::chrono::steady_clock::now() >= deadline;
         };
     }
-    reader.read(input, limits);
+    const bool eof = reader.read(input, limits);
     if (probe.tracks.empty()) {
         if (mode == CatalogMode::quick)
             throw std::runtime_error("No track table for the selected service in quick probe (" +
@@ -141,6 +153,21 @@ Catalog scan_catalog(const InputFiles& input, TransportOptions options, CatalogM
         throw std::runtime_error("No matching program or tracks found");
     }
     if (mode != CatalogMode::inventory) {
+        // A UHD picture can occupy more than the entire quick probe. Its SPS and the
+        // following NAL may already be complete inside the still-open PES.
+        if (!eof) {
+            for (auto [pid, index] : probe.probing) {
+                auto v = probe.video.find(index);
+                if (v == probe.video.end()) continue;
+                const auto prefix = reader.pending_pes_payload(pid);
+                if (!prefix.empty()) probe.tracks[index].properties = v->second.read(prefix);
+            }
+        }
+        for (auto& [index, v] : probe.video) {
+            auto& properties = probe.tracks[index].properties;
+            if (properties.empty()) properties = v.finish(eof);
+            if (properties.empty()) properties = "resolution unknown, frame rate unknown";
+        }
         for (auto& t : probe.tracks)
             if (t.format.is_aac() && t.properties.empty()) t.properties = "sample rate and channel layout unknown";
     }

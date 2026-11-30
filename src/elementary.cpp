@@ -1,4 +1,5 @@
 #include "elementary.hpp"
+#include "bit_reader.hpp"
 #include <algorithm>
 #include <ostream>
 #include <stdexcept>
@@ -122,29 +123,6 @@ std::string conversion_error(Format f, std::string_view suffix) {
     return message;
 }
 
-namespace {
-class Bits {
-public:
-    explicit Bits(Bytes bytes) : bytes_(bytes) {}
-    unsigned get(unsigned count) {
-        if (count > remaining()) throw std::runtime_error("Truncated LATM AudioMuxElement");
-        unsigned value = 0;
-        while (count) {
-            const unsigned available = 8 - unsigned(pos_ % 8);
-            const unsigned take = std::min(count, available);
-            value = (value << take) | ((bytes_[pos_ / 8] >> (available - take)) & ((1u << take) - 1));
-            pos_ += take;
-            count -= take;
-        }
-        return value;
-    }
-    size_t remaining() const { return bytes_.size() * 8 - pos_; }
-private:
-    Bytes bytes_;
-    size_t pos_ = 0;
-};
-}
-
 ElementaryWriter::ElementaryWriter(Format format, std::string suffix, std::ostream& out, Warning warning)
     : format_(format), suffix_(std::move(suffix)), out_(&out), warning_(std::move(warning)) {
     if (auto message = conversion_error(format_, suffix_); !message.empty()) throw std::runtime_error(message);
@@ -177,7 +155,7 @@ void ElementaryWriter::write_nals(Bytes sample) {
 
 void ElementaryWriter::write_latm(Bytes sample) {
     if (sample.empty() || sample.size() > 8191) throw std::runtime_error("Invalid LOAS element size");
-    Bits b(sample);
+    Bits b(sample, "Truncated LATM AudioMuxElement");
     auto unsupported = [&](const char* reason) {
         const char* allowed = format_.framing == Framing::loas ? ".loas" : "none for this profile";
         return std::runtime_error(std::string(reason) + " converting to " + suffix_ + ". Supported extensions: " + allowed);
@@ -255,7 +233,7 @@ void ElementaryWriter::observe_latm(Bytes sample, uint64_t offset) {
         latm_layout_ = AacLayout{};
         // Single-program, single-layer LATM v0. The ASC channel field is four bits (13 = 22.2).
         if (sample.size() >= 4 && sample[0] == 0x20 && sample[1] == 0) {
-            Bits asc(sample.subspan(2));
+            Bits asc(sample.subspan(2), "Truncated LATM AudioMuxElement");
             const unsigned profile = asc.get(5), frequency = asc.get(4), channels = asc.get(4);
             if (profile >= 1 && profile <= 4 && frequency < std::size(aac_rates))
                 latm_layout_ = AacLayout{profile, aac_rates[frequency], channels, asc.get(1) ? 960u : 1024u};
