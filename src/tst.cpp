@@ -1,4 +1,5 @@
 #include "cli_io.hpp"
+#include "bdmv.hpp"
 #include "check.hpp"
 #include "elementary.hpp"
 #include "delay.hpp"
@@ -13,12 +14,15 @@
 namespace fs = std::filesystem;
 using namespace ts_tools;
 namespace {
-constexpr auto help = R"(tst - list or extract tracks from a TS, M2TS or broadcast MMTS file
+constexpr auto help = R"help(tst - list or extract tracks from transport streams and Blu-ray playlists
 
 Usage: tst [--service NUMBER] INPUT [--list | --demux | SELECTOR OUTPUT ...]
   tst recording.ts
   tst recording.ts v: video.m2v a2: commentary.aac
   tst recording.mmts v1:video.hevc a:audio.loas
+  tst Movie/BDMV
+  tst Movie/BDMV "1)"
+  tst Movie/BDMV/PLAYLIST/00800.mpls 1: chapters.txt
 
 Selectors: 1:, 2:, ... in listing order, or v:, a:, s: and v2:, a2:, s2:, ...
 The output extension selects the elementary stream format. List tracks to see
@@ -29,7 +33,7 @@ available extensions. MPEG-2/HEVC + ADTS AAC uses delay compensation.
 --video N selects the reference video. --audio N selects an audio track for analysis.
 --keep-delay keeps complete AAC frames and marks each output with its delay.
 -h, --help    Show help
-)";
+)help";
 
 struct Request {
     char kind;
@@ -125,6 +129,10 @@ Catalog scan_catalog(const fs::path& input, const TransportOptions& options, con
 void list_tracks(const std::vector<Track>& tracks) {
     for (const auto& t : tracks) {
         std::cout << t.absolute << ": ";
+        if (t.format.kind == 'c') {
+            std::cout << t.properties << " chapters .txt\n";
+            continue;
+        }
         if (t.format.kind != '?') std::cout << t.format.kind << t.by_type << ": ";
         std::cout << t.format.name << (t.info.asset_type.empty() ? " PID 0x" : " packet ID 0x")
                   << std::hex << t.info.pid;
@@ -208,7 +216,7 @@ struct Planned { const Track* track; fs::path path; std::string ext; };
 using Outputs = std::vector<std::unique_ptr<Output>>;
 
 std::vector<Planned> plan_outputs(const fs::path& input, const std::vector<Track>& tracks,
-                     std::vector<Request> requests, bool automatic) {
+                     std::vector<Request> requests, bool automatic, bool in_current_dir = false) {
     std::vector<Planned> outputs;
     if (automatic) {
         for (const auto& t : tracks) {
@@ -217,7 +225,7 @@ std::vector<Planned> plan_outputs(const fs::path& input, const std::vector<Track
                 continue;
             }
             if (t.format.kind == 'v' && t.by_type > 1) continue;
-            auto path = input.parent_path() / input.stem();
+            auto path = in_current_dir ? input.stem() : input.parent_path() / input.stem();
             path += "." + std::to_string(t.absolute) + std::string(t.format.suffix);
             requests.push_back({0, t.absolute, path});
         }
@@ -263,6 +271,49 @@ void extract_media(const fs::path& input, const TransportOptions& options, Outpu
     extract.read(input);
 }
 
+Format bd_format(const StreamInfo& info) {
+    switch (info.type) {
+    case 0x82: return {'a', "DTS", ""};
+    case 0x85: return {'a', "DTS-HD High Resolution", ""};
+    case 0x86: return {'a', "DTS-HD Master Audio", ""};
+    case 0x80: return {'a', "Blu-ray LPCM", ""};
+    case 0x83: return {'a', "Dolby TrueHD", ""};
+    case 0x84: return {'a', "Dolby Digital Plus", ""};
+    case 0xea: return {'v', "VC-1", ""};
+    default: return identify(info);
+    }
+}
+
+int run_playlist(const fs::path& path, std::vector<Request> requests, bool automatic) {
+    const auto pl = read_playlist(path);
+    std::cout << utf8(path.filename()) << "  " << bd_timestamp(pl.duration) << "  "
+              << pl.items.size() << " PlayItems\n";
+    std::vector<Track> tracks;
+    if (!pl.chapters.empty())
+        tracks.push_back({{}, {'c', "Chapters", ".txt"}, 1, 1, std::to_string(pl.chapters.size())});
+    std::map<char, unsigned> counts;
+    for (const auto& info : pl.items.front().streams) {
+        const auto format = bd_format(info);
+        tracks.push_back({info, format, unsigned(tracks.size() + 1), ++counts[format.kind]});
+    }
+    if (!automatic && requests.empty()) {
+        for (const auto& it : pl.items)
+            std::cout << "  " << it.clip << ".m2ts [" << bd_timestamp(it.in) << ", " << bd_timestamp(it.out)
+                      << ") STC " << unsigned(it.stc) << " connection " << unsigned(it.connection) << '\n';
+        if (!pl.limitation.empty()) std::cout << "Unsupported media extraction: " << pl.limitation << '\n';
+        list_tracks(tracks);
+        return 0;
+    }
+    auto plans = plan_outputs(path, tracks, std::move(requests), automatic, true);
+    if (plans.size() != 1 || plans.front().track->format.kind != 'c')
+        throw std::runtime_error("Playlist media extraction unavailable");
+    OutputFile file(plans.front().path);
+    file.stream << bd_chapter_text(pl);
+    file.commit();
+    std::cout << utf8(plans.front().path) << '\n';
+    return 0;
+}
+
 int run(const std::vector<std::string>& args) {
     TransportOptions options;
     bool flags = true, automatic = false, list = false, check = false;
@@ -292,10 +343,39 @@ int run(const std::vector<std::string>& args) {
         } else throw std::runtime_error("Unknown option: " + arg);
     }
     if (positional.empty()) { std::cout << help; return 1; }
-    const fs::path input = path_from_utf8(positional[0]);
-    if (!fs::is_regular_file(input)) throw std::runtime_error("Expected a regular TS/M2TS/MMTS input: " + utf8(input));
+    fs::path input = path_from_utf8(positional[0]);
+    const bool disc = fs::is_directory(input);
+    const bool playlist = disc || is_mpls(input);
+    if (playlist && (options.service || check || analyze || keep || video || audio))
+        throw std::runtime_error("Service, integrity check and delay options require a transport stream file");
+    size_t first_selector = 1;
+    if (disc) {
+        bool skipped = false;
+        auto titles = disc_titles(input, [&](const std::string& message) {
+            skipped = true;
+            std::cerr << "warning: " << message << '\n';
+        });
+        if (positional.size() == 1 && !automatic) {
+            for (size_t i = 0; i < titles.size(); ++i) {
+                const auto& t = titles[i];
+                std::cout << i + 1 << ") " << utf8(t.path.filename()) << "  " << bd_timestamp(t.duration)
+                          << "  " << t.items << " PlayItems";
+                if (!t.limitation.empty()) std::cout << "  (" << t.limitation << ")";
+                std::cout << '\n';
+            }
+            return skipped ? 2 : 0;
+        }
+        if (positional.size() < 2 || !positional[1].ends_with(')'))
+            throw std::runtime_error("Select a listed title, for example \"1)\"");
+        const auto index = number(std::string_view(positional[1]).substr(0, positional[1].size() - 1),
+                                  std::numeric_limits<unsigned>::max());
+        if (!index || index > titles.size()) throw std::runtime_error("Title number outside listing");
+        input = titles[index - 1].path;
+        first_selector = 2;
+    }
+    if (!fs::is_regular_file(input)) throw std::runtime_error("Missing input: " + utf8(input));
     std::vector<Request> requests;
-    for (size_t i = 1; i < positional.size(); ++i) {
+    for (size_t i = first_selector; i < positional.size(); ++i) {
         const auto& arg = positional[i];
         const auto colon = arg.find(':');
         if (colon == arg.npos) throw std::runtime_error("Expected track selector: " + arg);
@@ -308,6 +388,7 @@ int run(const std::vector<std::string>& args) {
     }
     if ((automatic && list) || (!requests.empty() && (automatic || list)))
         throw std::runtime_error("Choose one of --list, --demux, or explicit outputs");
+    if (playlist) return run_playlist(input, std::move(requests), automatic);
 
     unsigned warnings = 0;
     Warning warn = [&](const std::string& message) {

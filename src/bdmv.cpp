@@ -1,0 +1,215 @@
+#include "bdmv.hpp"
+#include "cli_io.hpp"
+
+#include <algorithm>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+
+namespace fs = std::filesystem;
+namespace ts_tools {
+namespace {
+// Each nested section owns only the bytes inside its declared length.
+struct Fields {
+    Bytes data;
+    Bytes take(size_t n) {
+        if (n > data.size()) throw std::runtime_error("Truncated Blu-ray metadata section");
+        auto result = data.first(n);
+        data = data.subspan(n);
+        return result;
+    }
+    uint32_t integer(unsigned n) {
+        uint32_t result = 0;
+        for (auto b : take(n)) result = (result << 8) | b;
+        return result;
+    }
+    std::string str(size_t n) {
+        auto s = take(n);
+        return {s.begin(), s.end()};
+    }
+    Fields section(unsigned length_bytes) { return {take(integer(length_bytes))}; }
+};
+std::vector<uint8_t> metadata(const fs::path& path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const auto size = file.tellg();
+    if (size < 0 || size > 16 * 1024 * 1024)
+        throw std::runtime_error("Missing or oversized Blu-ray metadata: " + utf8(path));
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(bytes.data()), size))
+        throw std::runtime_error("Cannot read Blu-ray metadata: " + utf8(path));
+    return bytes;
+}
+Fields at(Bytes file, uint32_t offset) {
+    if (offset >= file.size()) throw std::runtime_error("Blu-ray metadata offset outside file");
+    return {file.subspan(offset)};
+}
+void header(Fields& f, std::string_view magic) {
+    if (f.str(4) != magic) throw std::runtime_error("Invalid " + std::string(magic) + " signature");
+    const auto version = f.str(4);
+    if (version != "0100" && version != "0200" && version != "0300")
+        throw std::runtime_error("Unsupported Blu-ray metadata version " + version);
+}
+void limit(BdPlaylist& pl, std::string reason) {
+    if (pl.limitation.empty()) pl.limitation = std::move(reason);
+}
+void read_item(Fields item, BdPlaylist& pl) {
+    BdItem it{};
+    it.clip = item.str(5);
+    if (it.clip.find_first_not_of("0123456789") != it.clip.npos || item.str(4) != "M2TS")
+        throw std::runtime_error("Invalid or unsupported Blu-ray clip identifier");
+    const auto flags = item.integer(2);
+    it.connection = flags & 15;
+    if (it.connection != 1 && it.connection != 5 && it.connection != 6)
+        limit(pl, "unsupported PlayItem connection");
+    it.stc = item.integer(1);
+    it.in = item.integer(4);
+    it.out = item.integer(4);
+    if (it.out < it.in) throw std::runtime_error("Invalid PlayItem IN/OUT range");
+    item.take(9);
+    if (item.integer(1)) {
+        limit(pl, "still playback");
+        pl.timeline_limitation = "still playback";
+    }
+    item.take(2);
+    if (flags & 16) {
+        limit(pl, "multi-angle playlist");
+        auto angles = item.integer(1);
+        if (!angles) throw std::runtime_error("Invalid angle count");
+        item.take(1 + (angles - 1) * 10);
+    }
+    auto stn = item.section(2);
+    stn.take(2);
+    auto counts = stn.take(8);
+    stn.take(4);
+    if (std::any_of(counts.begin() + 3, counts.end(), [](uint8_t n){ return n != 0; }))
+        limit(pl, "interactive, secondary or enhancement streams");
+    std::set<uint16_t> pids;
+    for (unsigned group = 0; group < 3; ++group) {
+        for (unsigned i = 0; i < counts[group]; ++i) {
+            auto entry = stn.section(1);
+            auto attr = stn.section(1);
+            if (entry.integer(1) != 1) { limit(pl, "subpath stream"); continue; }
+            StreamInfo info{};
+            info.pid = entry.integer(2);
+            if (info.pid < 0x10 || info.pid >= 0x1fff || !pids.insert(info.pid).second)
+                throw std::runtime_error("Invalid or duplicate primary PID");
+            info.type = attr.integer(1);
+            if (group != 0) {
+                if (group == 1 || info.type == 0x92) attr.take(1);
+                info.language = attr.str(3);
+            }
+            it.streams.push_back(std::move(info));
+        }
+    }
+    if (!pl.items.empty()) {
+        const auto& first = pl.items.front().streams;
+        if (!std::equal(first.begin(), first.end(), it.streams.begin(), it.streams.end(),
+                        [](const auto& a, const auto& b){ return a.type == b.type && a.language == b.language; }))
+            limit(pl, "primary track layout changes between PlayItems");
+    }
+    pl.duration += it.out - it.in;
+    pl.items.push_back(std::move(it));
+}
+}
+
+bool is_mpls(const fs::path& path) {
+    const auto ext = utf8(path.extension());
+    return ext == ".mpls" || ext == ".MPLS";
+}
+BdPlaylist read_playlist(const fs::path& path) {
+    auto bytes = metadata(path);
+    Fields f{bytes};
+    header(f, "MPLS");
+    auto list = at(bytes, f.integer(4)).section(4);
+    auto marks = at(bytes, f.integer(4)).section(4);
+    auto ext = f.integer(4);
+    BdPlaylist pl{};
+    pl.path = path;
+    auto app = at(bytes, 40).section(4);
+    app.take(1);
+    if (app.integer(1) != 1) {
+        limit(pl, "non-sequential playback");
+        pl.timeline_limitation = "non-sequential playback";
+    }
+    if (ext) {
+        auto extensions = at(bytes, ext).section(4);
+        if (!extensions.data.empty()) {
+            extensions.take(7);
+            const auto count = extensions.integer(1);
+            for (unsigned i = 0; i < count; ++i) {
+                const auto id = extensions.integer(4);
+                extensions.take(8);
+                if (id != 0x00030005) limit(pl, "unsupported playlist extension"); // UHD static metadata is informational.
+            }
+        }
+    }
+    list.take(2);
+    const auto item_count = list.integer(2);
+    if (!item_count) throw std::runtime_error("Empty Blu-ray playlist");
+    if (list.integer(2)) limit(pl, "playlist subpaths");
+    std::vector<uint64_t> starts;
+    for (unsigned i = 0; i < item_count; ++i) {
+        starts.push_back(pl.duration);
+        read_item(list.section(2), pl);
+    }
+    const auto count = marks.integer(2);
+    for (unsigned i = 0; i < count; ++i) {
+        Fields mark{marks.take(14)};
+        mark.take(1);
+        if (mark.integer(1) != 1) continue; // Link marks do not start chapters.
+        auto index = mark.integer(2);
+        auto time = mark.integer(4);
+        if (index >= pl.items.size()) throw std::runtime_error("Invalid chapter PlayItem reference");
+        const auto& item = pl.items[index];
+        if (time < item.in || time > item.out) throw std::runtime_error("Chapter outside PlayItem range");
+        auto position = starts[index] + (time - item.in);
+        if (position < pl.duration) pl.chapters.push_back(position);
+    }
+    std::sort(pl.chapters.begin(), pl.chapters.end());
+    pl.chapters.erase(std::unique(pl.chapters.begin(), pl.chapters.end()), pl.chapters.end());
+    // Discs often put a final skip-to-end mark just before the end credits finish.
+    if (pl.chapters.size() > 1 && pl.duration - pl.chapters.back() < 45000) pl.chapters.pop_back();
+    return pl;
+}
+
+std::vector<BdTitle> disc_titles(const fs::path& input, const Warning& warn) {
+    auto dir = input / "PLAYLIST";
+    if (!fs::is_directory(dir)) dir = input / "BDMV" / "PLAYLIST";
+    if (!fs::is_directory(dir)) throw std::runtime_error("No BDMV/PLAYLIST directory in " + utf8(input));
+    std::vector<BdTitle> titles;
+    for (const auto& e : fs::directory_iterator(dir)) {
+        if (!e.is_regular_file() || !is_mpls(e.path())) continue;
+        try {
+            auto pl = read_playlist(e.path());
+            titles.push_back({e.path(), pl.duration, pl.items.size(), std::move(pl.limitation)});
+        } catch (const std::runtime_error& error) {
+            warn(utf8(e.path().filename()) + ": " + error.what());
+        }
+    }
+    if (titles.empty()) throw std::runtime_error("No readable MPLS playlists in " + utf8(dir));
+    std::sort(titles.begin(), titles.end(), [](const auto& a, const auto& b) {
+        return a.duration != b.duration ? a.duration > b.duration : a.path < b.path;
+    });
+    return titles;
+}
+std::string bd_timestamp(uint64_t ticks) {
+    const auto ms = (ticks + 22) / 45;
+    std::ostringstream result;
+    result << std::setfill('0') << std::setw(2) << ms / 3600000 << ':' << std::setw(2) << ms / 60000 % 60
+           << ':' << std::setw(2) << ms / 1000 % 60 << '.' << std::setw(3) << ms % 1000;
+    return result.str();
+}
+std::string bd_chapter_text(const BdPlaylist& pl) {
+    if (!pl.timeline_limitation.empty())
+        throw std::runtime_error("Unsupported chapter timeline: " + pl.timeline_limitation);
+    std::ostringstream text;
+    for (size_t i = 0; i < pl.chapters.size(); ++i) {
+        std::ostringstream key;
+        key << "CHAPTER" << std::setfill('0') << std::setw(2) << i + 1;
+        text << key.str() << '=' << bd_timestamp(pl.chapters[i]) << "\r\n" << key.str() << "NAME=\r\n";
+    }
+    return text.str();
+}
+}
