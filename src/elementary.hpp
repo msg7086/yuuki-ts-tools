@@ -7,7 +7,7 @@
 #include <utility>
 
 namespace ts_tools {
-enum class Framing { pes, nal_lengths, latm_element, loas, mmt_sample, bd_lpcm, bd_truehd };
+enum class Framing { pes, nal_lengths, latm_element, loas, mmt_sample, bd_lpcm, bd_truehd, bd_pgs };
 struct Format {
     char kind;
     std::string_view name, suffix;
@@ -39,7 +39,7 @@ public:
     ElementaryWriter(Format format, AudioPart observe, Warning warning);
     void write(Bytes unit, const PacketTime& time = {});
     void split_audio(AudioPart select_part) { select_part_ = std::move(select_part); }
-    void write_bd_pgs(Bytes unit, const PacketTime& time, int64_t clip_midpoint, int64_t title_origin);
+    void write_bd_pgs(Bytes unit, const PacketTime& time, int64_t clip_midpoint, std::optional<int64_t> title_origin);
     void write_bd_pcm(Bytes unit, const PacketTime& time, std::optional<uint32_t> in, std::optional<uint32_t> end);
     void finish();
     void reset();

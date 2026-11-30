@@ -87,6 +87,10 @@ Format identify(const StreamInfo& info) {
     }
     switch (info.type) {
     case 0x80: if (info.hdmv) return {'a', "Blu-ray LPCM", ".wav", Framing::bd_lpcm}; break;
+    case 0x82: if (info.hdmv) return {'a', "DTS", ".dts"}; break;
+    case 0x85: if (info.hdmv) return {'a', "DTS-HD High Resolution", ".dtshd"}; break;
+    case 0x86: if (info.hdmv) return {'a', "DTS-HD Master Audio", ".dtshd"}; break;
+    case 0x84: if (info.hdmv) return {'a', "Dolby Digital Plus", ".eac3"}; break;
     case 0x83: if (info.hdmv) return {'a', "Dolby TrueHD + AC-3", ".thd", Framing::bd_truehd}; break;
     case 0xea: if (info.hdmv) return {'v', "VC-1", ".vc1"}; break;
     case 0x01: return {'v', "MPEG-1 video", ".m1v"};
@@ -97,7 +101,9 @@ Format identify(const StreamInfo& info) {
     case 0x0f: return {'a', "AAC (ADTS)", ".aac"};
     case 0x11: return {'a', "AAC (LOAS/LATM)", ".loas", Framing::loas};
     case 0x81: return {'a', "AC-3", ".ac3"};
-    case 0x90: return {'s', "PGS segment payload", ".pgs"};
+    case 0x90:
+        if (info.hdmv) return {'s', "Blu-ray PGS", ".pgs", Framing::bd_pgs};
+        return {'s', "PGS segment payload", ".pgs"};
     case 0x06:
         if (info.data_component == 0x08 || info.data_component == 0x12)
             return {'s', "ARIB B24", ".b24"};
@@ -110,6 +116,7 @@ std::vector<std::string_view> suffixes(Format f) {
     if (f.suffix.empty()) return {};
     std::vector<std::string_view> result{f.suffix};
     if (f.framing == Framing::bd_truehd) { result.push_back(".truehd"); result.push_back(".ac3"); }
+    if (f.framing == Framing::bd_pgs && f.suffix == ".pgs") result.push_back(".sup");
     if (f.suffix == ".sup") result.push_back(".pgs");
     if (f.suffix == ".hevc") result.push_back(".h265");
     if (f.suffix == ".h264") result.push_back(".avc");
@@ -288,6 +295,10 @@ void ElementaryWriter::write(Bytes unit, const PacketTime& time) {
     input_end_ += unit.size();
     if (adts_ || (select_part_ && format_.suffix == ".aac")) { write_adts(unit); return; }
     switch (format_.framing) {
+    case Framing::bd_pgs:
+        // A standalone clip has no title origin. SUP stores the low 32 bits of the source clock.
+        write_bd_pgs(unit, time, static_cast<int64_t>(time.raw_pts90.value_or(0)), std::nullopt);
+        break;
     case Framing::bd_truehd:
         if (time.pes_stream_id_extension != 0x72 && time.pes_stream_id_extension != 0x76)
             throw std::runtime_error("Missing or unknown Blu-ray TrueHD/AC-3 PES stream ID extension");
@@ -315,10 +326,10 @@ void ElementaryWriter::write_bd_pcm(Bytes unit, const PacketTime& time, std::opt
     bytes_ += pcm_.write(*out_, unit, time, in, end);
 }
 
-void ElementaryWriter::write_bd_pgs(Bytes unit, const PacketTime& time, int64_t clip_midpoint, int64_t title_origin) {
+void ElementaryWriter::write_bd_pgs(Bytes unit, const PacketTime& time, int64_t clip_midpoint, std::optional<int64_t> title_origin) {
     if (suffix_ == ".pgs") { put(unit); return; }
     auto stamp = [&](size_t index, int64_t source_time) {
-        const auto ticks = std::max<int64_t>(0, title_origin + source_time);
+        const auto ticks = title_origin ? std::max<int64_t>(0, *title_origin + source_time) : uint32_t(source_time);
         if (ticks > UINT32_MAX) throw std::runtime_error("Subtitle time exceeds the 32-bit SUP timestamp range");
         for (unsigned i = 0; i < 4; ++i) sup_header_[index + i] = uint8_t(ticks >> (24 - i * 8));
     };

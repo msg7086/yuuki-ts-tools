@@ -504,7 +504,7 @@ void Demuxer::section(uint16_t pid, Bytes b) {
         if (allow_preroll_) {
             if (packet_offset_ <= 2 * 1024 * 1024)
                 for (const auto& s : streams)
-                    if (is_audio(s.type) || is_video(s.type) || (s.hdmv && (s.type == 0x80 || s.type == 0x83 || s.type == 0xea)))
+                    if (is_audio(s.type) || is_video(s.type) || (s.hdmv && ((s.type >= 0x80 && s.type <= 0x86) || s.type == 0x90 || s.type == 0xea)))
                         initial_ts_av_.push_back(s);
             allow_preroll_ = false;
         }
@@ -609,7 +609,7 @@ void Demuxer::emit_pes(uint16_t pid, Assembly& a) {
                 a.time.pts = unwrap_time(*raw, uint64_t{1} << 33, 90000, pcr ? pcr : last_pts_);
                 last_pts_ = a.time.pts;
             }
-            if (options_.disc_clip && flags == 3 && b[8] >= 10) {
+            if ((options_.disc_clip || (kinds_[pid] == Kind::elementary && b[3] == 0xbd)) && flags == 3 && b[8] >= 10) {
                 const auto dts = decode_pts(b.subspan(14, 5), 1);
                 if (dts) a.time.raw_dts90 = *dts;
                 else warning_("Invalid DTS encoding on PID " + std::to_string(pid));

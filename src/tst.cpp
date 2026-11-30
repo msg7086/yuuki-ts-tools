@@ -278,14 +278,9 @@ void extract_media(const InputFiles& input, const TransportOptions& options, Out
 }
 
 Format bd_format(const StreamInfo& info) {
-    switch (info.type) {
-    case 0x82: return {'a', "DTS", ".dts"};
-    case 0x85: return {'a', "DTS-HD High Resolution", ".dtshd"};
-    case 0x86: return {'a', "DTS-HD Master Audio", ".dtshd"};
-    case 0x90: return {'s', "PGS", ".sup"};
-    case 0x84: return {'a', "Dolby Digital Plus", ""};
-    default: return identify(info);
-    }
+    auto format = identify(info);
+    if (format.framing == Framing::bd_pgs) format.suffix = ".sup";
+    return format;
 }
 
 void publish_outputs(Outputs& outputs, bool automatic, const Warning& warn, const InputFiles& input) {
