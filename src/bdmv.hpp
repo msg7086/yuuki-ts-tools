@@ -9,7 +9,7 @@ struct BdItem {
     uint8_t stc, connection;
     uint32_t in, out; // Clock ticks at 45 kHz in this clip.
     std::vector<StreamInfo> streams; // Primary STN slots, in playlist order.
-    std::vector<uint8_t> attributes; // Length-prefixed STN coding attributes in slot order.
+    std::vector<uint8_t> attributes; // Original group, slot and length-prefixed STN coding attributes.
 };
 struct BdPlaylist {
     std::filesystem::path path;
@@ -18,12 +18,14 @@ struct BdPlaylist {
     uint64_t duration = 0;
     std::string limitation;
     std::string timeline_limitation;
+    bool has_auxiliary = false; // Subpaths or non-primary STN groups are omitted from media selection.
 };
 struct BdTitle {
     std::filesystem::path path;
     uint64_t duration;
     size_t items;
     std::string limitation;
+    bool has_auxiliary;
 };
 bool is_mpls(const std::filesystem::path& path);
 BdPlaylist read_playlist(const std::filesystem::path& path);

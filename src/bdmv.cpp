@@ -84,13 +84,22 @@ void read_item(Fields item, BdPlaylist& pl) {
     auto counts = stn.take(8);
     stn.take(4);
     if (std::any_of(counts.begin() + 3, counts.end(), [](uint8_t n){ return n != 0; }))
-        limit(pl, "interactive, secondary or enhancement streams");
+        pl.has_auxiliary = true;
     std::set<uint16_t> pids;
     for (unsigned group = 0; group < 3; ++group) {
         for (unsigned i = 0; i < counts[group]; ++i) {
             auto entry = stn.section(1);
             auto attr = stn.section(1);
-            if (entry.integer(1) != 1) { limit(pl, "subpath stream"); continue; }
+            const auto route = entry.integer(1);
+            if (route != 1) {
+                if (route == 2 || route == 3 || route == 4) {
+                    entry.take(route == 2 ? 4 : 3); // Subpath references live outside this PlayItem.
+                    pl.has_auxiliary = true;
+                } else limit(pl, "unknown STN stream entry type");
+                continue;
+            }
+            it.attributes.push_back(static_cast<uint8_t>(group));
+            it.attributes.push_back(static_cast<uint8_t>(i));
             it.attributes.push_back(static_cast<uint8_t>(attr.data.size()));
             it.attributes.insert(it.attributes.end(), attr.data.begin(), attr.data.end());
             StreamInfo info{};
@@ -145,19 +154,22 @@ BdPlaylist read_playlist(const fs::path& path) {
             for (unsigned i = 0; i < count; ++i) {
                 const auto id = extensions.integer(4);
                 extensions.take(8);
-                if (id != 0x00030005) limit(pl, "unsupported playlist extension"); // UHD static metadata is informational.
+                if (id == 0x00010001 || id == 0x00020002) pl.has_auxiliary = true; // PiP metadata or additional SubPaths.
+                else if (id != 0x00030005) limit(pl, "unsupported playlist extension"); // UHD static metadata is informational.
             }
         }
     }
     list.take(2);
     const auto item_count = list.integer(2);
     if (!item_count) throw std::runtime_error("Empty Blu-ray playlist");
-    if (list.integer(2)) limit(pl, "playlist subpaths");
+    const auto subpaths = list.integer(2);
+    if (subpaths) pl.has_auxiliary = true;
     std::vector<uint64_t> starts;
     for (unsigned i = 0; i < item_count; ++i) {
         starts.push_back(pl.duration);
         read_item(list.section(2), pl);
     }
+    for (unsigned i = 0; i < subpaths; ++i) list.section(4);
     const auto count = marks.integer(2);
     for (unsigned i = 0; i < count; ++i) {
         Fields mark{marks.take(14)};
@@ -187,7 +199,7 @@ std::vector<BdTitle> disc_titles(const fs::path& input, const Warning& warn) {
         if (!e.is_regular_file() || !is_mpls(e.path())) continue;
         try {
             auto pl = read_playlist(e.path());
-            titles.push_back({e.path(), pl.duration, pl.items.size(), std::move(pl.limitation)});
+            titles.push_back({e.path(), pl.duration, pl.items.size(), std::move(pl.limitation), pl.has_auxiliary});
         } catch (const std::runtime_error& error) {
             warn(utf8(e.path().filename()) + ": " + error.what());
         }

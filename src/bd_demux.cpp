@@ -203,6 +203,7 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
 
 bool check_playlist(const BdPlaylist& pl, std::ostream& out, std::ostream& log) {
     if (!pl.limitation.empty()) throw std::runtime_error("Unsupported playlist check: " + pl.limitation);
+    if (pl.has_auxiliary) throw std::runtime_error("Playlist check does not cover subpaths or auxiliary streams");
     std::set<std::string> checked;
     bool damaged = false;
     for (size_t i = 0; i < pl.items.size(); ++i) {

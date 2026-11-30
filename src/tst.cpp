@@ -340,6 +340,7 @@ bool run_playlist(const fs::path& path, std::vector<Request> requests, bool auto
     const auto pl = read_playlist(path);
     std::cout << utf8(path.filename()) << "  " << bd_timestamp(pl.duration) << "  "
               << pl.items.size() << " PlayItems\n";
+    if (pl.has_auxiliary) std::cout << "Primary tracks only (subpaths and auxiliary streams omitted)\n";
     const bool damaged = check && check_playlist(pl, std::cout, std::cerr);
     if (check && !list && !automatic && requests.empty()) return damaged;
     std::vector<Track> tracks;
@@ -474,6 +475,7 @@ int run(const std::vector<std::string>& args) {
                 const auto& t = titles[i];
                 std::cout << i + 1 << ") " << utf8(t.path.filename()) << "  " << bd_timestamp(t.duration)
                           << "  " << t.items << " PlayItems";
+                if (t.has_auxiliary) std::cout << "  (primary tracks only)";
                 if (!t.limitation.empty()) std::cout << "  (" << t.limitation << ")";
                 std::cout << '\n';
             }
