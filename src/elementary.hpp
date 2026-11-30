@@ -1,12 +1,13 @@
 #pragma once
 #include "transport.hpp"
+#include "bluray_pcm.hpp"
 #include <deque>
 #include <iosfwd>
 #include <string_view>
 #include <utility>
 
 namespace ts_tools {
-enum class Framing { pes, nal_lengths, latm_element, loas, mmt_sample };
+enum class Framing { pes, nal_lengths, latm_element, loas, mmt_sample, bd_lpcm };
 struct Format {
     char kind;
     std::string_view name, suffix;
@@ -39,6 +40,7 @@ public:
     void write(Bytes unit, const PacketTime& time = {});
     void split_audio(AudioPart select_part) { select_part_ = std::move(select_part); }
     void write_bd_pgs(Bytes unit, const PacketTime& time, int64_t clip_midpoint, int64_t title_origin);
+    bool write_bd_pcm(Bytes unit, const PacketTime& time, std::optional<uint32_t> in, std::optional<uint32_t> end);
     void finish();
     void reset();
     void adjust_adts(AdtsHeader header, size_t leading_bytes, int64_t frames);
@@ -49,6 +51,7 @@ private:
     Format format_;
     std::string suffix_;
     std::ostream* out_;
+    BlurayPcm pcm_;
     AudioPart select_part_;
     std::optional<AacLayout> last_layout_, latm_layout_;
     uint64_t input_end_ = 0;

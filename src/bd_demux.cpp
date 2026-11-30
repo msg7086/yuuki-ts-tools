@@ -165,6 +165,14 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
                 const auto& s = *destinations.front();
                 const auto& info = *streams.at(pid);
                 try {
+                    if (info.type == 0x80) {
+                        const bool trim = joined || item.in != clip.start || item.out != clip.end;
+                        for (const auto* dest : destinations)
+                            if (dest->writer->write_bd_pcm(unit, time, trim ? std::optional(item.in) : std::nullopt,
+                                                         trim ? std::optional(item.out) : std::nullopt))
+                                written.insert(pid);
+                        return;
+                    }
                     if (!cuts[pid].accept(item, clip, info, s.kind, unit, time)) return;
                     if (joined && s.kind == 'a' && !audio_clocks[s.slot].accept(info, unit, time, origin)) return;
                 } catch (const std::runtime_error& error) {

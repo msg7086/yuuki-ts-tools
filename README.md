@@ -44,6 +44,7 @@ AVC 在时序固定且无逐图像结构信令时显示标称帧率。HEVC 读�
 | TS/M2TS MPEG-1 / MPEG-2 视频 | 分别为 `.m1v` / `.m2v` |
 | TS/M2TS AVC | `.h264`、`.avc` |
 | Blu-ray VC-1（直接打开 HDMV 片段或播放列表） | `.vc1`，保留原始视频码流 |
+| Blu-ray LPCM（HDMV 片段或播放列表） | `.wav`，支持 16/24-bit、48/96/192 kHz；按 WAVE 声道顺序写出，超过 RIFF 大小上限时使用 RF64 |
 | TS/M2TS HEVC，或广播 MMTS `hev1`（4 字节 NAL 长度、带内参数集） | `.hevc`、`.h265`，输出 Annex B |
 | TS/M2TS MPEG 音频、ADTS AAC、类型 0x81 的 AC-3 | 分别为 `.mpa`、`.aac`、`.ac3` |
 | TS/M2TS LOAS/LATM AAC | `.loas` 原载荷；支持的 AAC-LC 配置也可写为 `.aac`（ADTS） |
@@ -111,6 +112,8 @@ tst Movie/BDMV "1)" --demux
 播放列表拆流需要同一 BDMV 下的 `CLIPINF` 和 `STREAM`。程序按每个 PlayItem 的 STN 槽位、编码属性、语言和 PID 选择轨道，用 CLPI 核对文件长度与时钟范围。完整片段支持常见的 MPEG-2、AVC、HEVC、AC-3 和 PGS 段载荷；Blu-ray DTS 写入 `.dts`，DTS-HD 保留核心与扩展写入 `.dtshd`。自动拆流把章节和媒体写到**当前目录**，文件名为 `播放列表编号.绝对轨号.后缀`。
 
 播放列表的 PGS 字幕默认写为 `.sup`，各段的显示与解码时间换算到同一标题时间线，早于标题开头的时间取零。也可指定 `.pgs` 输出原始段载荷。
+
+LPCM 的片段内剪辑按采样点执行。一个 WAV 文件中的采样率、位深和声道布局必须一致。
 
 单段音频保留原始音帧。无缝连接的 AC-3 和带 48 kHz 核心的 DTS / DTS-HD 根据标题时间线处理接缝处重叠的帧。广播 AAC 延迟选项限于单文件录制。
 

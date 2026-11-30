@@ -157,6 +157,7 @@ std::optional<size_t> find_ttml(Bytes payload, bool require_root = false);
 bool is_b24(Bytes payload);
 uint32_t mpeg_crc(Bytes bytes);
 std::optional<int64_t> decode_pts(Bytes bytes, unsigned prefix);
+int64_t unwrap90(uint64_t raw, int64_t reference);
 Time unwrap_time(uint64_t raw, uint64_t modulus, uint64_t rate, std::optional<Time> reference);
 
 } // namespace ts_tools

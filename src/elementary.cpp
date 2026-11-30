@@ -86,6 +86,7 @@ Format identify(const StreamInfo& info) {
         return {'?', "unsupported asset", ""};
     }
     switch (info.type) {
+    case 0x80: if (info.hdmv) return {'a', "Blu-ray LPCM", ".wav", Framing::bd_lpcm}; break;
     case 0xea: if (info.hdmv) return {'v', "VC-1", ".vc1"}; break;
     case 0x01: return {'v', "MPEG-1 video", ".m1v"};
     case 0x02: return {'v', "MPEG-2 video", ".m2v"};
@@ -285,6 +286,7 @@ void ElementaryWriter::write(Bytes unit, const PacketTime& time) {
     input_end_ += unit.size();
     if (adts_ || (select_part_ && format_.suffix == ".aac")) { write_adts(unit); return; }
     switch (format_.framing) {
+    case Framing::bd_lpcm: write_bd_pcm(unit, time, {}, {}); break;
     case Framing::nal_lengths: write_nals(unit); break;
     case Framing::latm_element: {
         const size_t count = part_starts_.size();
@@ -302,15 +304,14 @@ void ElementaryWriter::write(Bytes unit, const PacketTime& time) {
     }
 }
 
+bool ElementaryWriter::write_bd_pcm(Bytes unit, const PacketTime& time, std::optional<uint32_t> in, std::optional<uint32_t> end) {
+    const auto count = pcm_.write(*out_, unit, time, in, end);
+    bytes_ += count;
+    return count != 0;
+}
+
 void ElementaryWriter::write_bd_pgs(Bytes unit, const PacketTime& time, int64_t clip_midpoint, int64_t title_origin) {
     if (suffix_ == ".pgs") { put(unit); return; }
-    auto unwrap90 = [](uint64_t raw, int64_t reference) {
-        constexpr int64_t period = int64_t{1} << 33;
-        auto delta = (static_cast<int64_t>(raw) - reference) % period;
-        if (delta > period / 2) delta -= period;
-        if (delta < -period / 2) delta += period;
-        return reference + delta;
-    };
     auto stamp = [&](size_t index, int64_t source_time) {
         const auto ticks = std::max<int64_t>(0, title_origin + source_time);
         if (ticks > UINT32_MAX) throw std::runtime_error("Subtitle time exceeds the 32-bit SUP timestamp range");
@@ -420,6 +421,7 @@ void ElementaryWriter::convert_loas(Bytes pes) {
 }
 
 void ElementaryWriter::finish() {
+    if (format_.framing == Framing::bd_lpcm) bytes_ += pcm_.finish(*out_);
     if (pgs_prefix_ || pgs_remaining_) throw std::runtime_error("Incomplete PGS segment at end of output");
     if (adts_ && (edit_frames_ || !bytes_)) throw std::runtime_error("Audio ends before delay compensation is complete");
     if (!pending_adts_.empty()) {
@@ -433,6 +435,7 @@ void ElementaryWriter::finish() {
 }
 
 void ElementaryWriter::reset() {
+    pcm_.reset();
     if (pgs_prefix_ || pgs_remaining_) throw std::runtime_error("Incomplete PGS segment at stream boundary");
     if (adts_) {
         if (edit_frames_ || first_adts_) throw std::runtime_error("Discontinuity during AAC start adjustment");

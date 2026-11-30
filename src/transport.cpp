@@ -75,6 +75,14 @@ std::optional<int64_t> decode_pts(Bytes b, unsigned prefix) {
            (int64_t(b[2] & 254) << 14) | (int64_t(b[3]) << 7) | (b[4] >> 1);
 }
 
+int64_t unwrap90(uint64_t raw, int64_t reference) {
+    constexpr int64_t period = int64_t{1} << 33;
+    auto delta = (static_cast<int64_t>(raw) - reference) % period;
+    if (delta > period / 2) delta -= period;
+    if (delta < -period / 2) delta += period;
+    return reference + delta;
+}
+
 Time unwrap_time(uint64_t raw, uint64_t modulus, uint64_t rate, std::optional<Time> reference) {
     int64_t ticks = static_cast<int64_t>(raw);
     const auto period = static_cast<int64_t>(modulus);
@@ -469,7 +477,8 @@ void Demuxer::section(uint16_t pid, Bytes b) {
         if (allow_preroll_) {
             if (packet_offset_ <= 2 * 1024 * 1024)
                 for (const auto& s : streams)
-                    if (is_audio(s.type) || is_video(s.type) || (s.hdmv && s.type == 0xea)) initial_ts_av_.push_back(s);
+                    if (is_audio(s.type) || is_video(s.type) || (s.hdmv && (s.type == 0x80 || s.type == 0xea)))
+                        initial_ts_av_.push_back(s);
             allow_preroll_ = false;
         }
         auto next_kinds = kinds_;
