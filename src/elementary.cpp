@@ -286,6 +286,12 @@ void ElementaryWriter::observe_latm(Bytes sample, uint64_t offset) {
         audio_frame({}, offset, 0); // Native passthrough keeps frames preceding the first StreamMuxConfig.
 }
 
+bool ElementaryWriter::selects_dolby_substream(int id) const {
+    if (id != 0x72 && id != 0x76)
+        throw std::runtime_error("Missing or unknown Blu-ray TrueHD/AC-3 PES stream ID extension");
+    return id == (suffix_ == ".ac3" ? 0x76 : 0x72);
+}
+
 void ElementaryWriter::write(Bytes unit, const PacketTime& time) {
     if (time.restart_audio_clock || (!time.use_audio_frame_duration && !time.pts)) forget_audio_clock();
     if (select_part_ && time.pts) {
@@ -302,9 +308,7 @@ void ElementaryWriter::write(Bytes unit, const PacketTime& time) {
         write_bd_pgs(unit, time, static_cast<int64_t>(time.raw_pts90.value_or(0)), std::nullopt);
         break;
     case Framing::bd_truehd:
-        if (time.pes_stream_id_extension != 0x72 && time.pes_stream_id_extension != 0x76)
-            throw std::runtime_error("Missing or unknown Blu-ray TrueHD/AC-3 PES stream ID extension");
-        if (time.pes_stream_id_extension == (suffix_ == ".ac3" ? 0x76 : 0x72)) put(unit);
+        if (selects_dolby_substream(time.pes_stream_id_extension)) put(unit);
         break;
     case Framing::bd_lpcm: write_bd_pcm(unit, time, {}, {}); break;
     case Framing::nal_lengths: write_nals(unit); break;

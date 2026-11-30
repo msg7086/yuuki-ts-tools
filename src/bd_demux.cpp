@@ -1,5 +1,7 @@
 #include "bdmv.hpp"
 #include "elementary.hpp"
+#include "audio_probe.hpp"
+#include "bit_reader.hpp"
 #include "cli_io.hpp"
 #include "check.hpp"
 
@@ -54,14 +56,55 @@ bool single_audio_frame(uint8_t type, Bytes b) {
     return b.size() == length + 1;
 }
 
+// Read the Advanced Profile headers up to the first picture. Only the first six
+// unescaped sequence bytes are needed to locate the interlace flag.
+struct Vc1Picture {
+    bool interlaced = false;
+    enum Type { other, intra, bi, b_picture };
+    Type inspect(Bytes unit, bool require_setup) {
+        bool sequence = false, entry = false;
+        for (size_t i=0; i+4<unit.size(); ++i) {
+            if (unit[i] || unit[i+1] || unit[i+2]!=1) continue;
+            const auto code = unit[i+3];
+            if (code==0x0f) {
+                std::array<uint8_t,6> data{};
+                unsigned used=0, zeros=0;
+                for (size_t j=i+4; j<unit.size() && used<data.size(); ++j) {
+                    const auto v=unit[j];
+                    if (zeros>=2 && v==3) { zeros=0; continue; }
+                    if (zeros>=2 && v==1) return other;
+                    data[used++]=v;
+                    zeros = v ? 0 : zeros+1;
+                }
+                sequence = used==data.size() && (data[0]>>6)==3;
+                if (sequence) interlaced = data[5]&0x40;
+            } else if (code==0x0e) entry=sequence;
+            else if (code==0x0d) {
+                if (require_setup && !entry) return other;
+                Bits bits(unit.subspan(i+4),"Truncated VC-1 picture");
+                if (interlaced && bits.get(1) && bits.get(1)) {
+                    const auto fields=bits.get(3);
+                    return fields==0 ? intra : other;
+                }
+                if (!bits.get(1)) return other; // P
+                if (!bits.get(1)) return b_picture;
+                if (!bits.get(1)) return intra;
+                return !bits.get(1) ? bi : other;
+            }
+        }
+        return other;
+    }
+};
+
 struct Cut {
+    Vc1Picture vc1;
     bool in_range = false, past_out = false;
     bool accept(const BdItem& item, const BdClip& clip, const StreamInfo& info, char kind,
                 Bytes unit, const PacketTime& time) {
         const bool head = item.in != clip.start, tail = item.out != clip.end;
         if (!head && !tail) return true;
         if (!time.raw_pts90) throw std::runtime_error("Missing PES timestamp at clip edit: " + item.clip);
-        const auto pts = *time.raw_pts90 / 2;
+        const auto pts = unwrap90(*time.raw_pts90,int64_t(item.in)+item.out) / 2;
         const bool before = head && pts < item.in, after = tail && pts >= item.out;
         if (kind == 'a') {
             if (!single_audio_frame(info.type, unit))
@@ -69,13 +112,51 @@ struct Cut {
             return !before && !after;
         }
         if (kind != 'v') throw std::runtime_error("Internal subtitle edits are unsupported");
+        if (info.type==0xea && before && in_range) {
+            const auto type = vc1.inspect(unit,false);
+            if (type==Vc1Picture::b_picture || type==Vc1Picture::bi) return false;
+        }
         if (before && in_range) throw std::runtime_error("Open GOP crosses PlayItem IN");
         if (after) past_out = true;
         if (before || after) return false;
         if (past_out) throw std::runtime_error("Reordered video crosses PlayItem OUT");
-        if (!in_range && head && (pts != item.in || !independent_picture(info.type, unit)))
+        if (!in_range && head && (pts != item.in || !(info.type == 0xea ?
+            vc1.inspect(unit,true) == Vc1Picture::intra : independent_picture(info.type, unit))))
             throw std::runtime_error("Video IN requires a closed random-access picture with in-band configuration");
         in_range = true;
+        return true;
+    }
+};
+
+struct DolbyCut {
+    std::optional<int64_t> next;
+    bool first = true;
+    void begin(bool seamless) { first=true; if (!seamless) next.reset(); }
+
+    bool accept(Bytes b, const PacketTime& t, const BdItem& item, int64_t origin, bool same_source) {
+        if (!t.raw_pts90) throw std::runtime_error("Missing Dolby PES timestamp at edit");
+        const auto pts=unwrap90(*t.raw_pts90,int64_t(item.in)+item.out);
+        if (pts < int64_t(item.in)*2 || pts >= int64_t(item.out)*2) return false;
+        const bool lossless=t.pes_stream_id_extension==0x72;
+        int duration=75; // One TrueHD AU at 48/96/192 kHz lasts 1/1200 s.
+        if (lossless) {
+            if (b.size()<8 || b.size()!=2u*((b[0]&15)*256+b[1]))
+                throw std::runtime_error("TrueHD edits require one timestamped access unit per PES");
+        } else {
+            const auto h=ac3_header(b);
+            if (!h || h->bytes!=b.size() || h->rate!=48000) throw std::runtime_error("Invalid companion AC-3 frame at edit");
+            duration=2880;
+        }
+        const auto title_pts=pts+origin;
+        if (first && next && title_pts + duration/2 < *next) return false;
+        if (next && std::abs(title_pts-*next) > duration/2)
+            throw std::runtime_error("Unresolved Dolby audio gap or overlap at playlist edit");
+        if (lossless && first && !(next && same_source) &&
+            (b.size()<14 || b[4]!=0xf8 || b[5]!=0x72 || b[6]!=0x6f || b[7]!=0xba ||
+             b[8]>>4>2 || b[12]!=0xb7 || b[13]!=0x52))
+            throw std::runtime_error("Independent TrueHD IN requires a major sync access unit");
+        first=false;
+        next=title_pts+duration;
         return true;
     }
 };
@@ -128,6 +209,7 @@ struct AudioJoin {
 void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& selected, const Warning& warn) {
     if (!pl.limitation.empty()) throw std::runtime_error("Unsupported playlist extraction: " + pl.limitation);
     std::map<const ElementaryWriter*, AudioJoin> audio_clocks;
+    std::map<const ElementaryWriter*, DolbyCut> dolby;
     uint64_t title_time = 0;
     for (size_t index = 0; index < pl.items.size(); ++index) {
         const auto& item = pl.items[index];
@@ -153,8 +235,7 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
         for (const auto* selection : active) {
             const auto& s = *selection;
             const auto& info = item.streams.at(s.run->positions[index-s.run->first_item]);
-            if (info.type == 0x83 && (joined(*s.run) || item.in != clip.start || item.out != clip.end))
-                throw std::runtime_error("TrueHD/AC-3 extraction requires complete, independently connected PlayItems: " + item.clip);
+            if (info.type == 0x83) dolby[s.writer].begin(seamless && s.run->first_item < index);
             if (s.kind == 's' && (item.in != clip.start || item.out != clip.end))
                 throw std::runtime_error("Internal subtitle edits are unsupported: " + item.clip);
             routes[info.pid].push_back(&s);
@@ -177,6 +258,20 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
                 const auto& s = *destinations.front();
                 const auto& info = *streams.at(pid);
                 try {
+                    if (info.type == 0x83 && (joined(*s.run) || item.in!=clip.start || item.out!=clip.end)) {
+                        const bool adjacent = index && pl.items[index-1].clip==item.clip && pl.items[index-1].stc==item.stc &&
+                                              pl.items[index-1].out==item.in;
+                        for (const auto* dest : destinations) {
+                            auto* writer=dest->writer;
+                            const auto run_index = index - dest->run->first_item;
+                            const bool same_pid = run_index && pl.items[index-1].streams.at(
+                                dest->run->positions[run_index-1]).pid == pid;
+                            if (writer->selects_dolby_substream(time.pes_stream_id_extension) &&
+                                dolby[writer].accept(unit,time,item,origin,adjacent && same_pid))
+                                writer->write(unit,time);
+                        }
+                        return;
+                    }
                     if (info.type == 0x80) {
                         const bool trim = joined(*s.run) || item.in != clip.start || item.out != clip.end;
                         for (const auto* dest : destinations)
