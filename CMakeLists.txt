@@ -23,7 +23,7 @@ target_sources(aribcaption PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/b24_
 
 add_library(tinyxml2 STATIC third_party/tinyxml2/tinyxml2.cpp)
 target_include_directories(tinyxml2 PUBLIC third_party/tinyxml2)
-add_library(tst_core STATIC src/transport.cpp src/mmts.cpp src/cli_io.cpp src/check.cpp)
+add_library(tst_core STATIC src/input_files.cpp src/transport.cpp src/mmts.cpp src/cli_io.cpp src/check.cpp)
 add_library(tst_subtitles STATIC src/subtitles.cpp src/ttml.cpp src/formatting.cpp)
 target_link_libraries(tst_subtitles PUBLIC tst_core aribcaption::aribcaption PRIVATE tinyxml2)
 add_executable(tst src/tst.cpp src/bdmv.cpp src/bd_demux.cpp src/elementary.cpp src/delay.cpp)

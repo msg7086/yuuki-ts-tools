@@ -101,7 +101,7 @@ struct AudioStart {
 
 int64_t delay_ms(Time delay) { return (delay + (delay < 0 ? -500 : 500)) / 1000; }
 
-std::map<uint16_t, AudioDelay> analyze_delays(const std::filesystem::path& input,
+std::map<uint16_t, AudioDelay> analyze_delays(const InputFiles& input,
         const TransportOptions& options, const StreamInfo& video, const std::vector<StreamInfo>& audio) {
     VideoStart picture;
     std::map<uint16_t, AudioStart> starts;

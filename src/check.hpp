@@ -6,7 +6,8 @@
 namespace ts_tools {
 class StreamCheck {
 public:
-    explicit StreamCheck(std::ostream& log, std::string heading = {}) : log_(log), heading_(std::move(heading)) {}
+    explicit StreamCheck(std::ostream& log, std::string heading = {}, const InputFiles* files = nullptr)
+        : log_(log), heading_(std::move(heading)), files_(files) {}
     void packet(Demuxer& reader, Bytes packet, uint64_t offset);
     void reset();
     void event(const char* name, uint64_t offset, int pid = -1, bool error = true);
@@ -22,5 +23,6 @@ private:
     uint64_t errors_ = 0;
     std::ostream& log_;
     std::string heading_;
+    const InputFiles* files_;
 };
 }

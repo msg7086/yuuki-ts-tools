@@ -4,14 +4,24 @@
 
 #include <algorithm>
 #include <cstring>
-#include <fstream>
 #include <sstream>
 #include <stdexcept>
 
 namespace ts_tools {
 namespace {
 constexpr size_t max_pes = 4 * 1024 * 1024;
+bool sync_run(Bytes bytes, size_t stride, size_t min_packets = 2) {
+    const size_t count = std::min<size_t>(5, bytes.size() / stride);
+    if (count < min_packets) return false;
+    const size_t prefix = stride == 192 ? 4 : 0;
+    for (size_t i = 0; i < count; ++i)
+        if (bytes[prefix + i * stride] != 0x47) return false;
+    return true;
+}
 uint16_t be16(Bytes b, size_t i) { return uint16_t((b[i] << 8) | b[i + 1]); }
+uint32_t section_crc(Bytes b) {
+    return (uint32_t(be16(b, b.size() - 4)) << 16) | be16(b, b.size() - 2);
+}
 bool is_video(uint8_t t) { return t == 1 || t == 2 || t == 0x1b || t == 0x24 || t == 0x42; }
 bool is_audio(uint8_t t) { return t == 3 || t == 4 || t == 0x0f || t == 0x11 || t == 0x81; }
 bool carries_sections(uint8_t type) {
@@ -96,25 +106,24 @@ Demuxer::Demuxer(TransportOptions options, Warning warning,
     if (options_.pid && *options_.pid < kinds_.size()) kinds_[*options_.pid] = Kind::caption;
 }
 
-void Demuxer::read(const std::filesystem::path& path, uint64_t probe_limit) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) throw std::runtime_error("Cannot open input file");
+void Demuxer::read(const InputFiles& files, uint64_t probe_limit) {
+    InputReader input(files);
+    joined_ = files.joined();
     constexpr size_t block_size = 1024 * 1024;
     std::vector<uint8_t> buffer(block_size + 2048);
     size_t remaining = 0;
     uint64_t base = 0;
     bool eof = false, lost_sync = false;
     while (!eof) {
-        input.read(reinterpret_cast<char*>(buffer.data() + remaining), block_size);
-        const auto count = static_cast<size_t>(input.gcount());
-        if (input.bad() || (input.fail() && !input.eof())) throw std::runtime_error("Input read failed");
-        eof = input.eof();
+        const size_t count = input.read({buffer.data() + remaining, block_size});
+        eof = count < block_size;
         bytes_read_ += count;
         const size_t size = remaining + count;
         size_t pos = 0;
         if (!packet_size_) {
             const Bytes initial(buffer.data(), size);
             if (options_.packet_size == -1 || (options_.packet_size == 0 && probe_mmts(initial))) {
+                if (joined_) throw std::runtime_error("Joined transport input supports TS and M2TS only");
                 packet_size_ = -1;
                 auto result = read_mmts(input, initial, options_, warning_, on_caption_, media_);
                 streams_ = std::move(result.streams); service_ = result.service;
@@ -127,12 +136,7 @@ void Demuxer::read(const std::filesystem::path& path, uint64_t probe_limit) {
             for (; pos + 2 * 188 <= size; ++pos) {
                 for (const int stride : {188, 192}) {
                     if (options_.packet_size && stride != options_.packet_size) continue;
-                    const size_t sync = stride == 192 ? 4 : 0;
-                    const size_t checks = std::min<size_t>(5, (size - pos) / stride);
-                    bool valid = checks >= 2;
-                    for (size_t n = 0; n < checks; ++n)
-                        valid &= buffer[pos + sync + n * stride] == 0x47;
-                    if (valid) { packet_size_ = stride; break; }
+                    if (sync_run(initial.subspan(pos), stride)) { packet_size_ = stride; break; }
                 }
                 if (packet_size_) break;
             }
@@ -154,6 +158,9 @@ void Demuxer::read(const std::filesystem::path& path, uint64_t probe_limit) {
         while (pos + stride <= size) {
             if (base + pos >= probe_limit) return;
             if (buffer[pos + prefix] != 0x47 || lost_sync) {
+                const Bytes ahead(buffer.data() + pos, size - pos);
+                if (joined_ && sync_run(ahead, stride == 188 ? 192 : 188, 5))
+                    throw std::runtime_error("TS packet size changed in joined input" + files.location(base + pos));
                 if (!lost_sync) {
                     allow_preroll_ = false;
                     if (options_.check) {
@@ -164,11 +171,7 @@ void Demuxer::read(const std::filesystem::path& path, uint64_t probe_limit) {
                     lost_sync = true;
                 }
                 if (pos + 5 * stride > size && !eof) break;
-                const size_t checks = std::min<size_t>(5, (size - pos) / stride);
-                bool valid = checks >= 2;
-                for (size_t n = 0; n < checks; ++n)
-                    valid &= buffer[pos + prefix + n * stride] == 0x47;
-                if (!valid) { ++pos; continue; }
+                if (!sync_run(ahead, stride)) { ++pos; continue; }
                 lost_sync = false;
             }
             std::optional<uint32_t> arrival;
@@ -329,24 +332,38 @@ bool Demuxer::has_pmt() const {
                        [](const auto& p){ return p.second.version >= 0; });
 }
 
-void Demuxer::check_pat(Bytes b) {
+void Demuxer::collect_pat(Bytes b) {
     if (b.size() < 12 || (b.size() - 12) % 4 || b[6] > b[7]) { warning_("Invalid PAT length"); return; }
     const int version = (be16(b, 3) << 5) | ((b[5] >> 1) & 31);
     if (version != pat_version_) { pat_parts_.clear(); pat_version_ = version; }
-    auto [it, added] = pat_parts_.try_emplace(b[6]);
-    if (!added) return;
-    for (size_t i = 8; i + 4 <= b.size() - 4; i += 4)
-        if (be16(b, i)) it->second.emplace_back(be16(b, i), be16(b, i + 2) & 0x1fff);
+    const auto crc = section_crc(b);
+    auto [it, added] = pat_parts_.try_emplace(b[6], PatPart{crc, {}});
+    if (!added) {
+        if (joined_ && it->second.crc != crc) throw std::runtime_error("PAT changed without a version update in joined input");
+        return;
+    }
+    for (size_t i = 8; i + 4 <= b.size() - 4; i += 4) {
+        const auto service = be16(b, i);
+        if (!service) continue;
+        it->second.entries.emplace_back(service, be16(b, i + 2) & 0x1fff);
+        if (joined_ && options_.check && !service_ && (!options_.service || *options_.service == service))
+            service_ = service;
+    }
     if (pat_parts_.size() != size_t(b[7]) + 1) return;
     decltype(checked_pmts_) next;
-    for (const auto& [part, entries] : pat_parts_) {
-        (void)part;
-        for (auto [service, pid] : entries) {
+    bool found_service = false;
+    for (const auto& [number, part] : pat_parts_) {
+        (void)number;
+        for (auto [service, pid] : part.entries) {
+            if (service == service_) found_service = true;
+            if (!options_.check) continue;
             auto old = checked_pmts_.find(pid);
             next.emplace(pid, old != checked_pmts_.end() && old->second.service == service ?
                          std::move(old->second) : CheckedProgram{service});
         }
     }
+    if (joined_ && service_ && !found_service) throw std::runtime_error("Selected service disappeared from joined input");
+    if (!options_.check) return;
     checked_pmts_ = std::move(next);
     check_routes();
 }
@@ -362,9 +379,13 @@ void Demuxer::section(uint16_t pid, Bytes b) {
     if (!(b[1] & 0x80) || b[0] != (pid == 0 ? 0 : 2)) { warning_("Invalid program table header"); return; }
     if (!(b[5] & 1)) return;
     if (pid == 0 && b[0] == 0) {
-        if (options_.check) { check_pat(b); return; }
-        if (initial_tsid_ && *initial_tsid_ != be16(b, 3)) allow_preroll_ = false;
+        if (initial_tsid_ && *initial_tsid_ != be16(b, 3)) {
+            if (joined_) throw std::runtime_error("Transport stream ID changed in joined input");
+            allow_preroll_ = false;
+        }
         initial_tsid_ = be16(b, 3);
+        if (options_.check || joined_) collect_pat(b);
+        if (options_.check) return;
         for (size_t i = 8; i + 4 <= b.size() - 4; i += 4)
             if (const auto id = be16(b, i)) services_.insert(id);
         bool matched = false;
@@ -387,7 +408,12 @@ void Demuxer::section(uint16_t pid, Bytes b) {
         if (b.size() < 16) { warning_("Invalid PMT length"); return; }
         if (options_.check && be16(b, 3) != checked_pmts_.at(pid).service) return;
         const int version = (b[5] >> 1) & 31;
-        if ((options_.check ? checked_pmts_.at(pid).version : pmt_version_) == version) return;
+        const uint32_t crc = section_crc(b);
+        if ((options_.check ? checked_pmts_.at(pid).version : pmt_version_) == version) {
+            if (joined_ && (options_.check ? checked_pmts_.at(pid).crc : pmt_crc_) != crc)
+                throw std::runtime_error("PMT changed without a version update in joined input");
+            return;
+        }
         if (b[6] || b[7]) { warning_("Multi-section PMT is not supported"); return; }
         size_t pos = 12 + (be16(b, 10) & 0x0fff);
         std::vector<StreamInfo> streams;
@@ -415,6 +441,7 @@ void Demuxer::section(uint16_t pid, Bytes b) {
             auto& program = checked_pmts_.at(pid);
             program.streams = std::move(streams);
             program.version = version;
+            program.crc = crc;
             check_routes();
             return;
         }
@@ -459,6 +486,7 @@ void Demuxer::section(uint16_t pid, Bytes b) {
         if (pcr_pid_ && *pcr_pid_ != next_pcr) discontinuity();
         pcr_pid_ = next_pcr;
         pmt_version_ = version;
+        pmt_crc_ = crc;
     }
 }
 

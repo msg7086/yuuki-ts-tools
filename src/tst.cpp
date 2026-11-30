@@ -19,6 +19,8 @@ constexpr auto help = R"help(tst - list or extract tracks from transport streams
 Usage: tst [--service NUMBER] INPUT [TITLE] [--check] [--list | --demux | SELECTOR OUTPUT ...]
   tst recording.ts
   tst recording.ts v: video.m2v a2: commentary.aac
+  tst "part1.ts+part2.ts" v: video.m2v a: audio.aac
+  tst "part+1.ts" + "part+2.ts" --check
   tst recording.mmts v1:video.hevc a:audio.loas
   tst Movie/BDMV
   tst Movie/BDMV "1)"
@@ -82,7 +84,7 @@ struct Catalog {
     std::set<uint16_t> services;
 };
 
-Catalog scan_catalog(const fs::path& input, const TransportOptions& options, const Warning& warn) {
+Catalog scan_catalog(const InputFiles& input, const TransportOptions& options, const Warning& warn) {
     std::vector<Track> tracks;
     std::map<uint16_t, size_t> probing;
     ElementaryConsumer inventory{
@@ -160,7 +162,7 @@ const Track* reference_video(const Catalog& catalog, std::optional<unsigned> num
 
 using Delays = std::map<unsigned, AudioDelay>;
 
-Delays measure(const fs::path& input, const TransportOptions& options, const Catalog& catalog,
+Delays measure(const InputFiles& input, const TransportOptions& options, const Catalog& catalog,
                std::optional<unsigned> video, const std::set<unsigned>& wanted) {
     const Track* reference = reference_video(catalog, video);
     Delays results;
@@ -216,7 +218,7 @@ fs::path delay_filename(const fs::path& path, int64_t ms) {
 struct Planned { const Track* track; fs::path path; std::string ext; };
 using Outputs = std::vector<std::unique_ptr<Output>>;
 
-std::vector<Planned> plan_outputs(const fs::path& input, const std::vector<Track>& tracks,
+std::vector<Planned> plan_outputs(const InputFiles& input, const std::vector<Track>& tracks,
                      std::vector<Request> requests, bool automatic, bool in_current_dir = false) {
     std::vector<Planned> outputs;
     if (automatic) {
@@ -226,7 +228,8 @@ std::vector<Planned> plan_outputs(const fs::path& input, const std::vector<Track
                 continue;
             }
             if (t.format.kind == 'v' && t.by_type > 1) continue;
-            auto path = in_current_dir ? input.stem() : input.parent_path() / input.stem();
+            const auto& first = input.first();
+            auto path = in_current_dir ? first.stem() : first.parent_path() / first.stem();
             path += "." + std::to_string(t.absolute) + std::string(t.format.suffix);
             requests.push_back({0, t.absolute, path});
         }
@@ -240,14 +243,14 @@ std::vector<Planned> plan_outputs(const fs::path& input, const std::vector<Track
         auto ext = utf8(r.path.extension());
         for (char& c : ext) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
         if (auto error = conversion_error(it->format, ext); !error.empty()) throw std::runtime_error(error);
-        if (same_path(input, r.path) || fs::is_directory(r.path))
+        if (input.contains(r.path) || fs::is_directory(r.path))
             throw std::runtime_error("Invalid output destination: " + utf8(r.path));
         outputs.push_back({&*it, r.path, std::move(ext)});
     }
     return outputs;
 }
 
-void extract_media(const fs::path& input, const TransportOptions& options, Outputs& outputs, const Warning& warn) {
+void extract_media(const InputFiles& input, const TransportOptions& options, Outputs& outputs, const Warning& warn) {
     std::map<uint16_t, std::vector<Output*>> routes;
     auto bind = [&](const std::vector<StreamInfo>& streams) {
         routes.clear();
@@ -347,6 +350,33 @@ bool run_playlist(const fs::path& path, std::vector<Request> requests, bool auto
     return damaged;
 }
 
+// A separate '+' takes literal member paths, including names that contain '+'.
+std::vector<fs::path> input_parts(const std::vector<std::string>& args, size_t& next) {
+    std::vector<fs::path> parts{path_from_utf8(args.front())};
+    next = 1;
+    if (next < args.size() && args[next] == "+") {
+        while (next < args.size() && args[next] == "+") {
+            if (++next == args.size() || args[next].empty() || args[next] == "+")
+                throw std::runtime_error("Missing input member after '+'");
+            parts.push_back(path_from_utf8(args[next++]));
+        }
+        return parts;
+    }
+    const auto& expression = args.front();
+    std::error_code ec;
+    if (expression.find('+') == expression.npos || fs::exists(parts.front(), ec)) return parts;
+    parts.clear();
+    for (size_t begin = 0;;) {
+        const auto end = expression.find('+', begin);
+        const auto member = expression.substr(begin, end - begin);
+        if (member.empty()) throw std::runtime_error("Missing input member in '+' expression");
+        parts.push_back(path_from_utf8(member));
+        if (end == expression.npos) break;
+        begin = end + 1;
+    }
+    return parts;
+}
+
 int run(const std::vector<std::string>& args) {
     TransportOptions options;
     bool flags = true, automatic = false, list = false, check = false;
@@ -376,12 +406,13 @@ int run(const std::vector<std::string>& args) {
         } else throw std::runtime_error("Unknown option: " + arg);
     }
     if (positional.empty()) { std::cout << help; return 1; }
-    fs::path input = path_from_utf8(positional[0]);
-    const bool disc = fs::is_directory(input);
-    const bool playlist = disc || is_mpls(input);
+    size_t first_selector;
+    auto members = input_parts(positional, first_selector);
+    auto& input = members.front();
+    const bool disc = members.size() == 1 && fs::is_directory(input);
+    const bool playlist = members.size() == 1 && (disc || is_mpls(input));
     if (playlist && (options.service || analyze || keep || video || audio))
         throw std::runtime_error("Service and delay options require a transport stream file");
-    size_t first_selector = 1;
     if (disc) {
         bool skipped = false;
         auto titles = disc_titles(input, [&](const std::string& message) {
@@ -406,7 +437,7 @@ int run(const std::vector<std::string>& args) {
         input = titles[index - 1].path;
         first_selector = 2;
     }
-    if (!fs::is_regular_file(input)) throw std::runtime_error("Missing input: " + utf8(input));
+    const InputFiles files(std::move(members));
     std::vector<Request> requests;
     for (size_t i = first_selector; i < positional.size(); ++i) {
         const auto& arg = positional[i];
@@ -428,7 +459,7 @@ int run(const std::vector<std::string>& args) {
         else if (warnings == 17) std::cerr << warning_label << " further messages suppressed\n";
     };
     if (playlist) {
-        const bool damaged = run_playlist(input, std::move(requests), automatic, check, list, warn);
+        const bool damaged = run_playlist(files.first(), std::move(requests), automatic, check, list, warn);
         return damaged || warnings ? 2 : 0;
     }
     const bool extracting = automatic || !requests.empty();
@@ -437,15 +468,15 @@ int run(const std::vector<std::string>& args) {
     if (!extracting && (keep || (!analyze && video))) throw std::runtime_error("Expected audio output");
     bool damaged = false;
     if (check) {
-        StreamCheck report(std::cerr);
+        StreamCheck report(std::cerr, {}, &files);
         auto checking = options;
         checking.check = &report;
         Demuxer reader(checking, warn, {});
-        reader.read(input);
+        reader.read(files);
         damaged = report.summary(std::cout);
         if (!extracting && !list && !analyze) return damaged ? 2 : 0;
     }
-    const Catalog catalog = scan_catalog(input, options, extracting ? Warning([](const std::string&) {}) : warn);
+    const Catalog catalog = scan_catalog(files, options, extracting ? Warning([](const std::string&) {}) : warn);
     std::cout << catalog.format << " service " << catalog.service << '\n';
     options.initial_ts_av = catalog.initial_ts_av;
     if (analyze) {
@@ -453,7 +484,7 @@ int run(const std::vector<std::string>& args) {
         for (const auto& t : catalog.tracks)
             if (t.format.kind == 'a' && (!audio || *audio == t.absolute)) wanted.insert(t.absolute);
         if (wanted.empty()) throw std::runtime_error("No matching audio track for analysis");
-        return print_delays(measure(input, options, catalog, video, wanted)) ? (damaged ? 2 : 0) : 3;
+        return print_delays(measure(files, options, catalog, video, wanted)) ? (damaged ? 2 : 0) : 3;
     }
     if (!extracting) {
         if (catalog.services.size() > 1) {
@@ -465,7 +496,7 @@ int run(const std::vector<std::string>& args) {
         if (warnings) std::cerr << warnings << " reader warning(s)\n";
         return damaged ? 2 : 0;
     }
-    auto plans = plan_outputs(input, catalog.tracks, std::move(requests), automatic);
+    auto plans = plan_outputs(files, catalog.tracks, std::move(requests), automatic);
     std::set<unsigned> wanted;
     bool has_audio = false;
     const bool supported_video = std::any_of(catalog.tracks.begin(), catalog.tracks.end(), [&](const Track& t) {
@@ -482,14 +513,14 @@ int run(const std::vector<std::string>& args) {
     if ((keep || video) && !has_audio) throw std::runtime_error("Expected an audio output");
     Delays delays;
     if (!wanted.empty()) {
-        delays = measure(input, options, catalog, video, wanted);
+        delays = measure(files, options, catalog, video, wanted);
         if (!print_delays(delays)) return 3;
     }
     Outputs outputs;
     for (auto& p : plans) {
         const auto it = delays.find(p.track->absolute);
         if (keep && it != delays.end()) p.path = delay_filename(p.path, delay_ms(*it->second.value));
-        if (same_path(input, p.path) || fs::is_directory(p.path))
+        if (files.contains(p.path) || fs::is_directory(p.path))
             throw std::runtime_error("Invalid final output: " + utf8(p.path));
         for (const auto& o : outputs)
             if (same_path(o->path, p.path)) throw std::runtime_error("Duplicate output: " + utf8(p.path));
@@ -504,7 +535,7 @@ int run(const std::vector<std::string>& args) {
         }
         outputs.push_back(std::move(o));
     }
-    extract_media(input, options, outputs, warn);
+    extract_media(files, options, outputs, warn);
     publish_outputs(outputs, automatic, warn);
     if (warnings) std::cerr << warnings << " reader/writer warning(s)\n";
     return warnings || damaged ? 2 : 0;

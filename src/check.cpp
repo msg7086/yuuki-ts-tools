@@ -24,6 +24,7 @@ void StreamCheck::event(const char* name, uint64_t offset, int pid, bool error) 
         else log_ << name;
         log_ << " at byte " << offset;
         if (pid >= 0) log_ << " PID 0x" << std::hex << pid << std::dec;
+        if (files_) log_ << files_->location(offset);
         log_ << '\n';
     }
 }

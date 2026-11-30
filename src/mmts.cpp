@@ -100,7 +100,7 @@ public:
     Parser(const TransportOptions& options, Warning warning, std::function<void(const CaptionPacket&)> callback,
            ElementaryConsumer* media)
         : options_(options), warning_(std::move(warning)), callback_(std::move(callback)), media_(media) {}
-    MmtsResult read(std::istream& input, Bytes initial);
+    MmtsResult read(InputReader& input, Bytes initial);
 private:
     TransportOptions options_;
     Warning warning_;
@@ -133,14 +133,14 @@ void Parser::discard_fragments() {
     }
 }
 
-MmtsResult Parser::read(std::istream& input, Bytes initial) {
+MmtsResult Parser::read(InputReader& input, Bytes initial) {
     constexpr size_t block = 1024 * 1024;
     std::vector<uint8_t> buffer(std::max(block, initial.size()) + 65540);
     std::copy(initial.begin(), initial.end(), buffer.begin());
     size_t size = initial.size();
     result_.bytes = size;
     uint64_t base = 0;
-    bool eof = input.eof(), lost = false;
+    bool eof = initial.size() < block, lost = false;
     for (;;) {
         size_t pos = 0;
         while (pos + 4 <= size) {
@@ -173,10 +173,8 @@ MmtsResult Parser::read(std::istream& input, Bytes initial) {
         if (size) std::memmove(buffer.data(), buffer.data() + pos, size);
         // Resynchronization may retain up to three maximum-size TLV packets.
         if (buffer.size() < size + block) buffer.resize(size + block);
-        input.read(reinterpret_cast<char*>(buffer.data() + size), block);
-        const size_t got = static_cast<size_t>(input.gcount());
-        if (input.bad() || (input.fail() && !input.eof())) throw std::runtime_error("Input read failed");
-        result_.bytes += got; size += got; eof = input.eof();
+        const size_t got = input.read({buffer.data() + size, block});
+        result_.bytes += got; size += got; eof = got < block;
     }
     if (size && options_.check) options_.check->event("TLV_TRAILING_BYTES", base, -1, false);
     else if (size) warning_("Incomplete trailing TLV packet ignored");
@@ -568,7 +566,7 @@ bool probe_mmts(Bytes bytes) {
     return false;
 }
 
-MmtsResult read_mmts(std::istream& input, Bytes initial, const TransportOptions& options,
+MmtsResult read_mmts(InputReader& input, Bytes initial, const TransportOptions& options,
                      Warning warning, std::function<void(const CaptionPacket&)> on_caption, ElementaryConsumer* media) {
     return Parser(options, std::move(warning), std::move(on_caption), media).read(input, initial);
 }

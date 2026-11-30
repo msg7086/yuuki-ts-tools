@@ -12,7 +12,7 @@ struct AudioDelay {
 };
 
 // Analyze the same PMT routing and complete PES boundaries as extraction.
-std::map<uint16_t, AudioDelay> analyze_delays(const std::filesystem::path& input,
+std::map<uint16_t, AudioDelay> analyze_delays(const InputFiles& input,
     const TransportOptions& options, const StreamInfo& video, const std::vector<StreamInfo>& audio);
 int64_t delay_ms(Time delay);
 }

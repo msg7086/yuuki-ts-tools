@@ -1,5 +1,6 @@
 #pragma once
 
+#include "input_files.hpp"
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -73,7 +74,7 @@ class Demuxer {
 public:
     Demuxer(TransportOptions options, Warning warning,
             std::function<void(const CaptionPacket&)> on_caption, ElementaryConsumer* media = nullptr);
-    void read(const std::filesystem::path& path, uint64_t probe_limit = UINT64_MAX);
+    void read(const InputFiles& files, uint64_t probe_limit = UINT64_MAX);
     [[nodiscard]] const std::vector<StreamInfo>& streams() const { return streams_; }
     [[nodiscard]] std::optional<uint16_t> service() const { return service_; }
     [[nodiscard]] std::optional<Time> end_time() const { return end_time_; }
@@ -115,16 +116,18 @@ private:
     int pmt_version_ = -1;
     std::vector<StreamInfo> initial_ts_av_;
     std::set<uint16_t> services_;
-    bool allow_preroll_ = true;
+    bool allow_preroll_ = true, joined_ = false;
+    uint32_t pmt_crc_ = 0;
     std::optional<uint16_t> initial_tsid_;
     uint64_t packet_offset_ = 0;
-    struct CheckedProgram { uint16_t service; int version = -1; std::vector<StreamInfo> streams = {}; };
+    struct CheckedProgram { uint16_t service; int version = -1; uint32_t crc = 0; std::vector<StreamInfo> streams = {}; };
     std::map<uint16_t, CheckedProgram> checked_pmts_;
-    std::map<unsigned, std::vector<std::pair<uint16_t, uint16_t>>> pat_parts_;
+    struct PatPart { uint32_t crc; std::vector<std::pair<uint16_t, uint16_t>> entries; };
+    std::map<unsigned, PatPart> pat_parts_;
     int pat_version_ = -1;
     uint16_t check_pid_ = 0;
     uint64_t check_offset_ = 0;
-    void check_pat(Bytes section);
+    void collect_pat(Bytes section);
     void check_routes();
     unsigned segment_ = 0;
     void packet(Bytes bytes, uint64_t offset, std::optional<uint32_t> ats);

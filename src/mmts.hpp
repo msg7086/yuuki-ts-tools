@@ -1,6 +1,5 @@
 #pragma once
 #include "transport.hpp"
-#include <istream>
 
 namespace ts_tools {
 constexpr Time short_ntp_period = 65536LL * 1000000;
@@ -17,7 +16,7 @@ struct MmtsResult {
 
 bool probe_mmts(Bytes bytes);
 // Continue from the already-read probe block; the input is opened/scanned only once.
-MmtsResult read_mmts(std::istream& input, Bytes initial, const TransportOptions& options,
+MmtsResult read_mmts(InputReader& input, Bytes initial, const TransportOptions& options,
                      Warning warning, std::function<void(const CaptionPacket&)> on_caption,
                      ElementaryConsumer* media);
 } // namespace ts_tools
