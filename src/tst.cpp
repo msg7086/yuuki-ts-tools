@@ -152,7 +152,8 @@ Delays measure(const InputFiles& input, const TransportOptions& options, const C
         if (std::count_if(catalog.tracks.begin(), catalog.tracks.end(),
             [&](const Track& item) { return item.info.pid == t.info.pid || item.info.pid == v.info.pid; }) != 2)
             results[t.absolute].reason = "PID reused within recording; ambiguous start";
-        else if (catalog.format == "MMTS" || (v.info.type != 2 && v.info.type != 0x24) || t.info.type != 15)
+        else if (catalog.format == "MMTS" ? (v.info.asset_type != "hev1" || t.info.asset_type != "mp4a") :
+                 ((v.info.type != 2 && v.info.type != 0x24) || t.info.type != 15))
             results[t.absolute].reason = "Unsupported delay analysis for this codec pair";
         else {
             supported.push_back(t.info);
@@ -266,11 +267,15 @@ void extract_media(const InputFiles& input, const TransportOptions& options, Out
         [&](uint16_t pid, Bytes bytes) { for (auto* o : routes.at(pid)) o->writer.write(bytes); },
         [&](uint16_t pid) {
             if (const auto it = routes.find(pid); it != routes.end())
-                for (auto* o : it->second) o->writer.reset();
+                for (auto* o : it->second) {
+                    o->writer.reset();
+                    if (!o->info.asset_type.empty()) ++o->clock_segment;
+                }
         },
         [&](uint16_t pid, Bytes bytes, const PacketTime& time) {
             for (auto* o : routes.at(pid)) {
-                o->clock_segment = time.segment;
+                if (o->info.asset_type.empty()) o->clock_segment = time.segment;
+                else if (time.restart_audio_clock) ++o->clock_segment;
                 o->writer.write(bytes, time);
             }
         }};
@@ -633,9 +638,11 @@ int run(const std::vector<std::string>& args) {
         for (const auto& o : outputs)
             if (same_path(o->path, p.path)) throw std::runtime_error("Duplicate output: " + utf8(p.path));
         auto o = std::make_unique<Output>(p.path, *p.track, p.ext, warn, split);
-        if (it != delays.end()) {
+        if (keep && it != delays.end()) o->keep_video_pts = it->second.video_pts;
+        if (it != delays.end() && !keep && video && catalog.format == "MMTS")
+            std::cout << "Track " << p.track->absolute << ": using native MMTS audio timing\n";
+        if (it != delays.end() && catalog.format != "MMTS") {
             const auto& d = it->second;
-            if (keep) o->keep_video_pts = d.video_pts;
             const double frame_us = 1000000.0 * d.header.samples / d.header.rate;
             const int64_t frames = keep ? 0 : std::llround(*d.value / frame_us);
             o->writer.adjust_adts(d.header, d.leading_bytes, frames);

@@ -69,12 +69,18 @@ struct TransportOptions {
 
 // Each valid program table updates the routing before its payload is delivered.
 // Spans passed to these callbacks live only until the callback returns.
+struct MmtVideoClock {
+    uint32_t mpu;
+    std::optional<Time> base;
+    std::span<const std::optional<Time>> presentation_offsets;
+};
 struct ElementaryConsumer {
     std::function<void(const std::vector<StreamInfo>&)> catalog;
     std::function<bool(uint16_t)> selected;
     std::function<void(uint16_t, Bytes)> unit;
     std::function<void(uint16_t)> reset = {};
     std::function<void(uint16_t, Bytes, const PacketTime&)> timed_unit = {};
+    std::function<void(uint16_t, Bytes, uint64_t, MmtVideoClock)> video_mfu = {};
 };
 
 struct ReadLimits {

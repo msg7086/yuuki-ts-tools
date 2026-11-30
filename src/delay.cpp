@@ -69,6 +69,79 @@ struct VideoStart {
     }
 };
 
+// An MFU can hold parameter sets, individual slices, or multiple NALs. Only a
+// first VCL slice advances the decode-order index in the MPU timing descriptor.
+struct MmtVideoStart {
+    struct Picture { unsigned type; bool configured; uint64_t offset; };
+    std::optional<uint32_t> mpu;
+    bool from_start = false, finished = false, vps = false, sps = false, pps = false;
+    unsigned ordinal = 0;
+    std::vector<Picture> initial_pictures;
+    std::optional<Time> base;
+    std::vector<std::optional<Time>> offsets;
+    std::optional<Anchor> first;
+    std::string reason;
+
+    void picture(Picture p, size_t index) {
+        if (finished || !reason.empty()) return;
+        if (!first) {
+            if (!p.configured || p.type < 16 || p.type > 21) return;
+        } else {
+            if (p.type == 8 || p.type == 9) return; // RASL is discarded when starting at the IRAP.
+            if (p.type != 6 && p.type != 7) { finished = true; return; }
+        }
+        if (!base || index >= offsets.size() || !offsets[index]) {
+            reason = "Missing MMTS presentation timestamp at video random access"; return;
+        }
+        const auto pts = *base + *offsets[index];
+        if (!first || pts < first->pts) first = Anchor{pts, p.offset, 0};
+        if (p.type == 18 || p.type == 20) finished = true; // No leading pictures allowed.
+    }
+
+    void resolve_initial() {
+        // Recording began at an unknown ordinal. At the next consecutive MPU,
+        // the observed pictures form the tail of the previous decode schedule.
+        size_t index = offsets.size() >= initial_pictures.size() ? offsets.size() - initial_pictures.size() : offsets.size();
+        for (const auto& p : initial_pictures) picture(p, index++);
+        initial_pictures.clear();
+    }
+
+    void observe(Bytes b, uint64_t position, MmtVideoClock clock) {
+        if (mpu != clock.mpu) {
+            if (mpu && clock.mpu != *mpu + 1) { reason = "Missing MPU at video start"; return; }
+            resolve_initial();
+            from_start = mpu.has_value();
+            mpu = clock.mpu; ordinal = 0; base.reset(); offsets.clear();
+        }
+        if (clock.base) base = clock.base;
+        if (offsets.empty() && !clock.presentation_offsets.empty())
+            offsets.assign(clock.presentation_offsets.begin(), clock.presentation_offsets.end());
+        while (!b.empty() && !finished && reason.empty()) {
+            if (b.size() < 4) { reason = "Truncated MMTS HEVC NAL length"; return; }
+            const size_t size = (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (b[2] << 8) | b[3];
+            b = b.subspan(4);
+            if (size < 2 || size > b.size()) { reason = "Invalid MMTS HEVC NAL size"; return; }
+            const unsigned nal = (b[0] >> 1) & 63;
+            if (nal == 32) vps = true;
+            if (nal == 33) sps = true;
+            if (nal == 34) pps = true;
+            if (nal < 32 && size >= 3 && (b[2] & 0x80)) {
+                if ((b[0] & 1) || (b[1] & 0xf8)) { reason = "Unsupported multilayer MMTS HEVC"; return; }
+                Picture p{nal, vps && sps && pps, position};
+                if (from_start) picture(p, ordinal);
+                else {
+                    // The AU count is an eight-bit field.
+                    if (initial_pictures.size()==255) { reason = "MMTS video exceeds declared AU count"; return; }
+                    initial_pictures.push_back(p);
+                    if (initial_pictures.size() == offsets.size()) { resolve_initial(); from_start = true; }
+                }
+                ++ordinal;
+            }
+            b = b.subspan(size);
+        }
+    }
+};
+
 struct AudioStart {
     std::vector<uint8_t> prefix;
     std::vector<std::pair<size_t, PacketTime>> stamps;
@@ -97,12 +170,79 @@ struct AudioStart {
         if (prefix.size() == limit) result.reason = "No confirmed ADTS frame at the recording head";
     }
 };
+
+std::map<uint16_t, AudioDelay> analyze_mmt_delays(const InputFiles& input, const TransportOptions& options,
+        const StreamInfo& video, const std::vector<StreamInfo>& audio) {
+    MmtVideoStart picture;
+    struct Audio {
+        std::optional<uint64_t> offset;
+        std::unique_ptr<ElementaryWriter> reader;
+        AudioDelay result;
+    };
+    std::map<uint16_t, Audio> starts;
+    uint64_t position = 0;
+    for (const auto& track : audio) {
+        auto& a = starts[track.pid];
+        a.reader = std::make_unique<ElementaryWriter>(identify(track),
+            [&a, &position](AacLayout layout, size_t index) -> std::ostream* {
+                if (index == 0) {
+                    if (layout.profile != 2 || !layout.rate || !layout.channels)
+                        a.result.reason = "Expected configured MMTS LATM AAC-LC";
+                    a.offset = position;
+                }
+                return nullptr;
+            }, [](const std::string&) {});
+    }
+    auto need_audio = [](const Audio& a) { return a.result.reason.empty() && !(a.offset && a.reader->part_pts(0)); };
+    std::set<uint16_t> routed;
+    ElementaryConsumer head{
+        [&](const std::vector<StreamInfo>& streams) {
+            routed.clear();
+            for (const auto& s : streams)
+                if (s.same_component(video) || std::any_of(audio.begin(), audio.end(),
+                    [&](const auto& a) { return a.same_component(s); })) routed.insert(s.pid);
+        },
+        [&](uint16_t pid) { return routed.contains(pid) && (pid==video.pid ?
+            !picture.finished && picture.reason.empty() : need_audio(starts.at(pid))); }, {},
+        [&](uint16_t pid) {
+            if (pid == video.pid && !picture.finished) picture.reason = "Discontinuity at video start";
+            if (auto it = starts.find(pid); it != starts.end() && need_audio(it->second))
+                it->second.result.reason = "Discontinuity at audio start";
+        },
+        [&](uint16_t pid, Bytes b, const PacketTime& t) {
+            position = t.offset; starts.at(pid).reader->write(b,t);
+        },
+        [&](uint16_t, Bytes b, uint64_t pos, MmtVideoClock clock) { picture.observe(b,pos,clock); }
+    };
+    Demuxer reader(options, [](const std::string&) {}, {}, &head);
+    reader.read(input, {16*1024*1024, [&] {
+        return !picture.reason.empty() || (picture.finished &&
+            std::none_of(starts.begin(), starts.end(), [&](const auto& p) { return need_audio(p.second); }));
+    }});
+    std::map<uint16_t, AudioDelay> results;
+    for (auto& [pid, a] : starts) {
+        auto& r = a.result;
+        if (!picture.reason.empty()) r.reason = picture.reason;
+        else if (!picture.finished || !picture.first) r.reason = "No complete timestamped MMTS random-access GOP in probe";
+        else if (r.reason.empty()) {
+            if (need_audio(a)) r.reason = "No timestamp for first configured MMTS AAC frame";
+            else {
+                r.audio_pts = *a.reader->part_pts(0); r.audio_offset = *a.offset;
+                r.video_pts = picture.first->pts; r.video_offset = picture.first->offset;
+                r.value = r.audio_pts - r.video_pts;
+            }
+        }
+        results.emplace(pid,std::move(r));
+    }
+    return results;
+}
 }
 
 int64_t delay_ms(Time delay) { return (delay + (delay < 0 ? -500 : 500)) / 1000; }
 
 std::map<uint16_t, AudioDelay> analyze_delays(const InputFiles& input,
         const TransportOptions& options, const StreamInfo& video, const std::vector<StreamInfo>& audio) {
+    if (video.asset_type == "hev1") return analyze_mmt_delays(input,options,video,audio);
     VideoStart picture;
     std::map<uint16_t, AudioStart> starts;
     for (const auto& a : audio) starts.try_emplace(a.pid);

@@ -138,7 +138,9 @@ LPCM 的片段内剪辑按采样点执行。一个 WAV 文件中的采样率、�
 
 `tst recording.ts --analyze-delay` 分析所选节目中的 ADTS AAC-LC 音轨。`--video 1 --audio 2` 用绝对轨号指定参考对。程序在开头 16 MiB 寻找完整音频帧，以首个有配置的 MPEG-2 I 图像或 HEVC 随机访问图像及其前导显示图像中最早的 PTS 为视频起点。结果显示两处 PES 的时间与文件偏移。缺少依据或格式尚未支持时返回 3。
 
-HEVC 延迟处理目前限于 SPS 声明单一时间子层的码流。多时间子层的广播录制可能出现视频参考与 eac3to 结果相差数百毫秒的情况，程序会报告依据不足。开放 GOP 切头时，不同 AviSynth source 也可能选择不同的显示起点，即使拆出的 AAC 与 eac3to 对齐也会产生同步差异。
+广播 MMTS 的 `hev1` 视频与 `mp4a` AAC-LC 支持 `--analyze-delay` 和 `--keep-delay`。程序从 MPU 时间戳和逐图像描述符还原显示时间，跳过随机访问时应丢弃的 RASL 图像，并计入可显示的 RADL 图像。音频起点取拆流时第一个带有效配置的完整帧。普通 MMTS 拆流保留原始音频帧；例如 `tst recording.mmts a: main.loas --keep-delay` 会给文件名加上实测延迟。视频时钟、帧序或后续分段的时间依据不足时，延迟标记会报错。
+
+TS/M2TS 的 HEVC 延迟处理目前限于 SPS 声明单一时间子层的码流。多时间子层的广播录制可能出现视频参考与 eac3to 结果相差数百毫秒的情况，程序会报告依据不足。开放 GOP 切头时，不同 AviSynth source 也可能选择不同的显示起点，即使拆出的 AAC 与 eac3to 对齐也会产生同步差异。
 
 ## 广播录制检查
 

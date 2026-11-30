@@ -88,7 +88,7 @@ struct TimingInfo {
 };
 struct AuSchedule {
     bool explicit_intervals = false;
-    std::vector<Time> offsets;
+    std::vector<std::optional<Time>> offsets;
 };
 struct Asset {
     StreamInfo info{};
@@ -100,11 +100,11 @@ struct Asset {
     TimingInfo timing;
     std::optional<TimingInfo> previous_timing;
     std::map<uint32_t, Time> timestamps;
-    std::map<uint32_t, AuSchedule> audio_schedule;
+    std::map<uint32_t, AuSchedule> au_schedule;
 };
 
-// ARIB STD-B60, table 7-82 and Description 2. AAC has no frame reordering.
-std::map<uint32_t, AuSchedule> audio_schedule(Reader d) {
+// ARIB STD-B60, table 7-82. Video AUs are listed in decode order.
+std::map<uint32_t, AuSchedule> au_schedule(Reader d, bool video) {
     std::map<uint32_t, AuSchedule> result;
     const auto flags = d.u8(), type = (flags >> 1) & 3;
     const auto scale = flags & 1 ? d.u32() : 0;
@@ -112,17 +112,32 @@ std::map<uint32_t, AuSchedule> audio_schedule(Reader d) {
     if (type == 3) return result;
     while (!d.bytes.empty()) {
         const auto mpu = d.u32();
-        d.take(3); // leap indicator and decoding time offset
+        d.u8(); // leap indicator
+        const auto decode_offset = d.u16();
         const auto count = d.u8();
         auto& schedule = result[mpu];
         schedule.explicit_intervals = type != 0;
         Time ticks = 0;
+        std::optional<unsigned> first_interval;
+        bool constant = true;
         for (unsigned i = 0; i < count; ++i) {
-            d.u16(); // DTS to PTS
+            const auto composition_offset = d.u16();
             const bool known = scale && schedule.explicit_intervals;
-            schedule.offsets.push_back(i == 0 ? 0 : (known ? ticks * 1000000 / scale : -1));
-            ticks += type == 2 ? d.u16() : fixed;
+            std::optional<Time> offset;
+            if (video) {
+                if (scale && (i == 0 || known))
+                    offset = (ticks + composition_offset - decode_offset) * 1000000 / scale;
+            } else if (i == 0) offset = 0;
+            else if (known) offset = ticks * 1000000 / scale;
+            schedule.offsets.push_back(offset);
+            const unsigned interval = type == 2 ? d.u16() : fixed;
+            if (!first_interval) first_interval = interval;
+            else if (interval != *first_interval) constant = false;
+            ticks += interval;
         }
+        // A variable presentation interval need not be the decode interval for a reordered AU.
+        if (video && type == 2 && !constant && count > 1)
+            std::fill(schedule.offsets.begin()+1, schedule.offsets.end(), std::nullopt);
     }
     return result;
 }
@@ -482,9 +497,10 @@ void Parser::mpt(uint32_t flow_id, Bytes b) {
                     asset.timestamps[mpu] = stamp;
                     if (!epoch && !pids.empty()) epoch = ntp_near(clock, stamp, short_ntp_period) - clock;
                 }
-            } else if (tag == 0x8026 && media_ && media_->timed_unit && asset.info.asset_type == "mp4a") {
-                try { asset.audio_schedule.merge(audio_schedule(d)); }
-                catch (const Invalid&) { warning_("Ignoring truncated MMTS AAC timing descriptor"); }
+            } else if (tag == 0x8026 && media_ && ((media_->timed_unit && asset.info.asset_type == "mp4a") ||
+                       (media_->video_mfu && asset.info.asset_type == "hev1"))) {
+                try { asset.au_schedule.merge(au_schedule(d, asset.info.asset_type == "hev1")); }
+                catch (const Invalid&) { warning_("Ignoring truncated MMTS AU timing descriptor"); }
             } else if (tag == 0x8011) asset.info.component_tag = d.u16();
             else if (tag == 0x8020) {
                 asset.info.data_component = d.u16();
@@ -513,7 +529,7 @@ void Parser::mpt(uint32_t flow_id, Bytes b) {
                     }
                 };
                 remember(entry.timestamps, old->second.timestamps);
-                remember(entry.audio_schedule, old->second.audio_schedule);
+                remember(entry.au_schedule, old->second.au_schedule);
             }
             const auto [it, inserted] = assets.emplace(pid, std::move(entry));
             if (media_ && inserted) declared.push_back(it->second.info);
@@ -558,7 +574,7 @@ void Parser::mpu(Flow& flow, uint16_t pid, Bytes b, uint32_t sequence, PacketTim
     const auto part = (flags >> 1) & 3;
     auto& unit = flow.captions[pid];
     auto break_audio = [&] {
-        if (unit.audio_mpu) {
+        if (unit.audio_mpu || (media_ && media_->video_mfu && unit.seen_start)) {
             unit.audio_mpu.reset();
             unit.undated_units.clear();
             if (media_->reset) media_->reset(pid);
@@ -599,7 +615,15 @@ void Parser::mpu(Flow& flow, uint16_t pid, Bytes b, uint32_t sequence, PacketTim
             if (options_.check) return;
             if (media_ && media_->timed_unit && assets_.at(pid).info.asset_type == "mp4a")
                 audio_unit(pid, unit, data);
-            else if (media_) media_->unit(pid, data);
+            else if (media_ && media_->video_mfu && assets_.at(pid).info.asset_type == "hev1") {
+                const auto& asset = assets_.at(pid);
+                MmtVideoClock clock{unit.mpu, {}, {}};
+                if (const auto it = asset.timestamps.find(unit.mpu); it != asset.timestamps.end() && ntp_epoch_)
+                    clock.base = ntp_near(it->second - *ntp_epoch_, *unit.time.pts, long_ntp_period);
+                if (const auto it = asset.au_schedule.find(unit.mpu); it != asset.au_schedule.end())
+                    clock.presentation_offsets = it->second.offsets;
+                media_->video_mfu(pid, data, unit.time.offset, clock);
+            } else if (media_) media_->unit(pid, data);
             else caption(pid, mpu_sequence, data, unit.time);
         } else if (part >= 2 && was_pending && unit.data.empty()) warning_("Missing MMTS subtitle fragment; unit discarded");
     };
@@ -618,15 +642,15 @@ void Parser::audio_unit(uint16_t pid, Fragments& unit, Bytes data) {
     const auto& asset = assets_.at(pid);
     auto locate_tail = [&] {
         if (unit.undated_units.empty()) return;
-        const auto table = asset.audio_schedule.find(*unit.audio_mpu);
+        const auto table = asset.au_schedule.find(*unit.audio_mpu);
         const auto stamp = asset.timestamps.find(*unit.audio_mpu);
-        if (table == asset.audio_schedule.end() || stamp == asset.timestamps.end()) return;
+        if (table == asset.au_schedule.end() || stamp == asset.timestamps.end()) return;
         const auto& offsets = table->second.offsets;
         if (unit.audio_units > offsets.size()) return;
         const auto skipped = offsets.size() - unit.audio_units;
         const auto base = ntp_near(stamp->second - *ntp_epoch_, clock, long_ntp_period);
         for (const auto& [i, pts] : unit.undated_units)
-            if (offsets[skipped + i] >= 0) *pts = base + offsets[skipped + i];
+            if (auto delta = offsets[skipped + i]) *pts = base + *delta;
     };
     if (unit.audio_mpu != unit.mpu) {
         unit.audio_from_start = unit.audio_mpu && unit.mpu == *unit.audio_mpu + 1;
@@ -637,11 +661,11 @@ void Parser::audio_unit(uint16_t pid, Fragments& unit, Bytes data) {
         unit.audio_units = 0;
     }
     const auto index = unit.audio_units++;
-    const auto schedule = asset.audio_schedule.find(unit.mpu);
+    const auto schedule = asset.au_schedule.find(unit.mpu);
     const auto stamp = asset.timestamps.find(unit.mpu);
     // Broadcast recordings can set sample_number to zero on every AU. An observed
     // boundary or receipt of all declared AUs establishes the ordinal.
-    if (schedule != asset.audio_schedule.end()) {
+    if (schedule != asset.au_schedule.end()) {
         time.use_audio_frame_duration = !schedule->second.explicit_intervals;
         const auto count = schedule->second.offsets.size();
         if (!unit.audio_from_start && unit.audio_units == count) {
@@ -656,11 +680,11 @@ void Parser::audio_unit(uint16_t pid, Fragments& unit, Bytes data) {
         }
     }
     if (unit.audio_from_start && ntp_epoch_ && stamp != asset.timestamps.end()) {
-        Time offset = index == 0 ? 0 : -1;
-        if (schedule != asset.audio_schedule.end() && index < schedule->second.offsets.size())
+        std::optional<Time> offset;
+        if (index == 0) offset = 0;
+        if (schedule != asset.au_schedule.end() && index < schedule->second.offsets.size())
             offset = schedule->second.offsets[index];
-        if (offset >= 0)
-            time.pts = ntp_near(stamp->second - *ntp_epoch_, clock, long_ntp_period) + offset;
+        if (offset) time.pts = ntp_near(stamp->second - *ntp_epoch_, clock, long_ntp_period) + *offset;
     }
     media_->timed_unit(pid, data, time);
 }
