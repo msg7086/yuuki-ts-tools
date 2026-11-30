@@ -227,6 +227,8 @@ std::vector<Planned> plan_outputs(const InputFiles& input, const std::vector<Tra
             auto path = in_current_dir ? first.stem() : first.parent_path() / first.stem();
             path += "." + std::to_string(t.absolute) + std::string(t.format.suffix);
             requests.push_back({0, t.absolute, path});
+            if (t.format.framing == Framing::bd_truehd)
+                requests.push_back({0, t.absolute, path.replace_extension(".ac3")});
         }
         if (requests.empty()) throw std::runtime_error("No supported tracks to extract");
     }
@@ -281,7 +283,6 @@ Format bd_format(const StreamInfo& info) {
     case 0x85: return {'a', "DTS-HD High Resolution", ".dtshd"};
     case 0x86: return {'a', "DTS-HD Master Audio", ".dtshd"};
     case 0x90: return {'s', "PGS", ".sup"};
-    case 0x83: return {'a', "Dolby TrueHD", ""};
     case 0x84: return {'a', "Dolby Digital Plus", ""};
     default: return identify(info);
     }

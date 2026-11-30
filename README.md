@@ -44,6 +44,7 @@ AVC 在时序固定且无逐图像结构信令时显示标称帧率。HEVC 读�
 | TS/M2TS MPEG-1 / MPEG-2 视频 | 分别为 `.m1v` / `.m2v` |
 | TS/M2TS AVC | `.h264`、`.avc` |
 | Blu-ray VC-1（直接打开 HDMV 片段或播放列表） | `.vc1`，保留原始视频码流 |
+| Blu-ray TrueHD（含兼容 AC-3） | 同一轨指定 `.thd` 或 `.truehd` 提取无损音频，指定 `.ac3` 提取兼容音频。自动拆流分别写出两者 |
 | Blu-ray LPCM（HDMV 片段或播放列表） | `.wav`，支持 16/24-bit、48/96/192 kHz；按 WAVE 声道顺序写出，超过 RIFF 大小上限时使用 RF64 |
 | TS/M2TS HEVC，或广播 MMTS `hev1`（4 字节 NAL 长度、带内参数集） | `.hevc`、`.h265`，输出 Annex B |
 | TS/M2TS MPEG 音频、ADTS AAC、类型 0x81 的 AC-3 | 分别为 `.mpa`、`.aac`、`.ac3` |
@@ -102,6 +103,7 @@ tst Movie/BDMV
 tst Movie/BDMV "1)"
 tst Movie/BDMV/PLAYLIST/00800.mpls 1: chapters.txt
 tst Movie/BDMV "1)" v: movie.hevc a: soundtrack.dtshd s: subtitles.sup
+tst Movie/BDMV "1)" a: lossless.thd a: compatibility.ac3
 tst Movie/BDMV "1)" --demux
 ```
 
@@ -112,6 +114,8 @@ tst Movie/BDMV "1)" --demux
 播放列表拆流需要同一 BDMV 下的 `CLIPINF` 和 `STREAM`。程序按每个 PlayItem 的 STN 槽位、编码属性、语言和 PID 选择轨道，用 CLPI 核对文件长度与时钟范围。完整片段支持常见的 MPEG-2、AVC、HEVC、AC-3 和 PGS 段载荷；Blu-ray DTS 写入 `.dts`，DTS-HD 保留核心与扩展写入 `.dtshd`。自动拆流把章节和媒体写到**当前目录**，文件名为 `播放列表编号.绝对轨号.后缀`。
 
 播放列表的 PGS 字幕默认写为 `.sup`，各段的显示与解码时间换算到同一标题时间线，早于标题开头的时间取零。也可指定 `.pgs` 输出原始段载荷。
+
+TrueHD 和兼容 AC-3 按 PES 扩展流标识原样分开。播放列表中的此类音轨支持完整且独立连接的 PlayItem。
 
 LPCM 的片段内剪辑按采样点执行。一个 WAV 文件中的采样率、位深和声道布局必须一致。
 

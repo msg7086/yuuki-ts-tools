@@ -141,13 +141,16 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
         std::map<uint16_t, std::vector<const BdSelection*>> routes;
         std::map<uint16_t, const StreamInfo*> streams;
         std::map<uint16_t, Cut> cuts;
-        std::set<uint16_t> written;
+        std::map<const ElementaryWriter*, uint64_t> start_bytes;
         for (const auto& s : selected) {
             const auto& info = item.streams.at(s.slot);
+            if (info.type == 0x83 && (joined || item.in != clip.start || item.out != clip.end))
+                throw std::runtime_error("TrueHD/AC-3 extraction requires complete, independently connected PlayItems: " + item.clip);
             if (s.kind == 's' && (item.in != clip.start || item.out != clip.end))
                 throw std::runtime_error("Internal subtitle edits are unsupported: " + item.clip);
             routes[info.pid].push_back(&s);
             streams.emplace(info.pid, &info);
+            start_bytes.emplace(s.writer, s.writer->bytes_written());
             s.writer->reset();
             if (s.kind == 'a') audio_clocks[s.slot].begin(seamless);
         }
@@ -168,9 +171,8 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
                     if (info.type == 0x80) {
                         const bool trim = joined || item.in != clip.start || item.out != clip.end;
                         for (const auto* dest : destinations)
-                            if (dest->writer->write_bd_pcm(unit, time, trim ? std::optional(item.in) : std::nullopt,
-                                                         trim ? std::optional(item.out) : std::nullopt))
-                                written.insert(pid);
+                            dest->writer->write_bd_pcm(unit, time, trim ? std::optional(item.in) : std::nullopt,
+                                                      trim ? std::optional(item.out) : std::nullopt);
                         return;
                     }
                     if (!cuts[pid].accept(item, clip, info, s.kind, unit, time)) return;
@@ -180,9 +182,8 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
                 }
                 for (const auto* dest : destinations) {
                     if (info.type == 0x90) dest->writer->write_bd_pgs(unit, time, midpoint90, origin);
-                    else dest->writer->write(unit);
+                    else dest->writer->write(unit, time);
                 }
-                written.insert(pid);
             }
         };
         TransportOptions options;
@@ -192,9 +193,10 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
         Demuxer reader(options, warn, {}, &media);
         reader.read(clip.stream);
         if (!reader.has_pmt()) throw std::runtime_error("Missing Blu-ray PMT in " + item.clip);
-        for (const auto& [pid, destinations] : routes) {
-            if (destinations.front()->kind != 's' && !written.contains(pid))
-                throw std::runtime_error("Selected A/V track has no units in PlayItem " + item.clip);
+        for (const auto& s : selected) {
+            if (s.kind != 's' && s.writer->bytes_written() == start_bytes.at(s.writer))
+                throw std::runtime_error("Selected A/V output has no units in PlayItem " + item.clip +
+                                         " on PID " + std::to_string(item.streams[s.slot].pid));
         }
     }
 }

@@ -26,6 +26,7 @@ struct PacketTime {
     std::optional<Time> av, pcr_origin, ats_origin;
     std::optional<uint64_t> raw_pts90 = {}; // Original 33-bit PES timestamp for disc edit points.
     std::optional<uint64_t> raw_dts90 = {};
+    int pes_stream_id_extension = -1; // Extended stream ID from a stream_id 0xfd PES.
     bool use_audio_frame_duration = true; // False when an MMT descriptor supplies the AU intervals.
     bool restart_audio_clock = false;
     // The AU's ordinal in a cut MPU may only be identifiable at the next MPU boundary.

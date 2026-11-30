@@ -33,6 +33,33 @@ bool has_pes_header(uint8_t id) {
     return id != 0xbc && id != 0xbe && id != 0xbf && id != 0xf0 && id != 0xf1 &&
            id != 0xff && id != 0xf2 && id != 0xf8;
 }
+// ISO/IEC 13818-1 PES_extension_flag_2. Offsets are bounded by PES_header_data_length.
+int extended_stream_id(Bytes header) {
+    const unsigned flags = header[7];
+    if (!(flags & 1) || (flags >> 6) == 1) return -1;
+    size_t pos = 9;
+    if (flags & 0x80) pos += 5;
+    if (flags & 0x40) pos += 5;
+    if (flags & 0x20) pos += 6;
+    if (flags & 0x10) pos += 3;
+    if (flags & 8) ++pos;
+    if (flags & 4) ++pos;
+    if (flags & 2) pos += 2;
+    if (pos >= header.size()) return -1;
+    const auto extension = header[pos++];
+    if (!(extension & 1)) return -1;
+    if (extension & 0x80) pos += 16;
+    if (extension & 0x40) {
+        if (pos >= header.size()) return -1;
+        pos += 1 + header[pos];
+    }
+    if (extension & 0x20) pos += 2;
+    if (extension & 0x10) pos += 2;
+    if (pos >= header.size()) return -1;
+    const auto length = header[pos++];
+    if (!(length & 0x80) || !(length & 0x7f) || (length & 0x7fu) > header.size() - pos) return -1;
+    return header[pos] & 0x80 ? -1 : header[pos];
+}
 bool same_payload_packet(Bytes packet, Bytes previous, bool has_pcr) {
     // A retransmission may update its six PCR bytes while repeating the payload and flags.
     if (!has_pcr) return std::equal(packet.begin(), packet.end(), previous.begin());
@@ -477,7 +504,7 @@ void Demuxer::section(uint16_t pid, Bytes b) {
         if (allow_preroll_) {
             if (packet_offset_ <= 2 * 1024 * 1024)
                 for (const auto& s : streams)
-                    if (is_audio(s.type) || is_video(s.type) || (s.hdmv && (s.type == 0x80 || s.type == 0xea)))
+                    if (is_audio(s.type) || is_video(s.type) || (s.hdmv && (s.type == 0x80 || s.type == 0x83 || s.type == 0xea)))
                         initial_ts_av_.push_back(s);
             allow_preroll_ = false;
         }
@@ -591,6 +618,7 @@ void Demuxer::emit_pes(uint16_t pid, Assembly& a) {
     }
     if (kinds_[pid] == Kind::elementary) {
         if (header < b.size() && media_->selected(pid)) {
+            if (b[3] == 0xfd) a.time.pes_stream_id_extension = extended_stream_id(b.first(header));
             if (media_->timed_unit) media_->timed_unit(pid, b.subspan(header), a.time);
             else media_->unit(pid, b.subspan(header));
         }

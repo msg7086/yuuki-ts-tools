@@ -87,6 +87,7 @@ Format identify(const StreamInfo& info) {
     }
     switch (info.type) {
     case 0x80: if (info.hdmv) return {'a', "Blu-ray LPCM", ".wav", Framing::bd_lpcm}; break;
+    case 0x83: if (info.hdmv) return {'a', "Dolby TrueHD + AC-3", ".thd", Framing::bd_truehd}; break;
     case 0xea: if (info.hdmv) return {'v', "VC-1", ".vc1"}; break;
     case 0x01: return {'v', "MPEG-1 video", ".m1v"};
     case 0x02: return {'v', "MPEG-2 video", ".m2v"};
@@ -108,6 +109,7 @@ Format identify(const StreamInfo& info) {
 std::vector<std::string_view> suffixes(Format f) {
     if (f.suffix.empty()) return {};
     std::vector<std::string_view> result{f.suffix};
+    if (f.framing == Framing::bd_truehd) { result.push_back(".truehd"); result.push_back(".ac3"); }
     if (f.suffix == ".sup") result.push_back(".pgs");
     if (f.suffix == ".hevc") result.push_back(".h265");
     if (f.suffix == ".h264") result.push_back(".avc");
@@ -286,6 +288,11 @@ void ElementaryWriter::write(Bytes unit, const PacketTime& time) {
     input_end_ += unit.size();
     if (adts_ || (select_part_ && format_.suffix == ".aac")) { write_adts(unit); return; }
     switch (format_.framing) {
+    case Framing::bd_truehd:
+        if (time.pes_stream_id_extension != 0x72 && time.pes_stream_id_extension != 0x76)
+            throw std::runtime_error("Missing or unknown Blu-ray TrueHD/AC-3 PES stream ID extension");
+        if (time.pes_stream_id_extension == (suffix_ == ".ac3" ? 0x76 : 0x72)) put(unit);
+        break;
     case Framing::bd_lpcm: write_bd_pcm(unit, time, {}, {}); break;
     case Framing::nal_lengths: write_nals(unit); break;
     case Framing::latm_element: {
@@ -304,10 +311,8 @@ void ElementaryWriter::write(Bytes unit, const PacketTime& time) {
     }
 }
 
-bool ElementaryWriter::write_bd_pcm(Bytes unit, const PacketTime& time, std::optional<uint32_t> in, std::optional<uint32_t> end) {
-    const auto count = pcm_.write(*out_, unit, time, in, end);
-    bytes_ += count;
-    return count != 0;
+void ElementaryWriter::write_bd_pcm(Bytes unit, const PacketTime& time, std::optional<uint32_t> in, std::optional<uint32_t> end) {
+    bytes_ += pcm_.write(*out_, unit, time, in, end);
 }
 
 void ElementaryWriter::write_bd_pgs(Bytes unit, const PacketTime& time, int64_t clip_midpoint, int64_t title_origin) {
