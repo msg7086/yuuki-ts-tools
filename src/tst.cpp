@@ -39,6 +39,7 @@ available extensions. MPEG-2/HEVC + ADTS AAC uses delay compensation.
 --demux extracts the first video and all supported audio and subtitle tracks.
 --check scans all TS/M2TS PIDs or MMTS packet IDs, including main-clip access-point windows of Blu-ray titles.
 --analyze-delay reports AAC timing without extracting files.
+--angle N selects a Blu-ray angle (default 1).
 --video N selects the reference video. --audio N selects an audio track for analysis.
 --keep-delay keeps complete AAC frames and marks each output with its delay.
 AAC extraction splits on configuration changes by default. --no-split-on-config-change writes one file per track.
@@ -222,7 +223,7 @@ std::vector<Planned> plan_outputs(const InputFiles& input, const std::vector<Tra
                 std::cerr << "Skipping unsupported track " << t.absolute << '\n';
                 continue;
             }
-            if (t.format.kind == 'v' && t.by_type > 1) continue;
+            if (t.format.kind == 'v' && t.by_type > 1 && !t.primary_video_slot) continue;
             const auto& first = input.first();
             auto path = in_current_dir ? first.stem() : first.parent_path() / first.stem();
             path += "." + std::to_string(t.absolute) + std::string(t.format.suffix);
@@ -331,10 +332,11 @@ void publish_outputs(Outputs& outputs, bool automatic, const Warning& warn, cons
 }
 
 bool run_playlist(const fs::path& path, std::vector<Request> requests, bool automatic, bool check, bool list,
-                  const Warning& warn) {
-    const auto pl = read_playlist(path);
+                  const Warning& warn, unsigned angle) {
+    const auto pl = read_playlist(path,angle);
     std::cout << utf8(path.filename()) << "  " << bd_timestamp(pl.duration) << "  "
               << pl.items.size() << " PlayItems\n";
+    if (pl.angles > 1) std::cout << "Angle " << angle << " of " << pl.angles << '\n';
     if (pl.has_auxiliary) std::cout << "Primary tracks only (subpaths and auxiliary streams omitted)\n";
     const bool damaged = check && check_playlist(pl, std::cout, std::cerr);
     if (check && !list && !automatic && requests.empty()) return damaged;
@@ -342,9 +344,11 @@ bool run_playlist(const fs::path& path, std::vector<Request> requests, bool auto
     if (!pl.chapters.empty())
         tracks.push_back({{}, {'c', "Chapters", ".txt"}, 1, 1, std::to_string(pl.chapters.size())});
     std::map<char, unsigned> counts;
-    for (const auto& info : pl.items.front().streams) {
+    for (const auto& bt : pl.tracks) {
+        const auto& info = bt.info;
         const auto format = bd_format(info);
         tracks.push_back({info, format, unsigned(tracks.size() + 1), ++counts[format.kind]});
+        tracks.back().primary_video_slot = bt.group == 0 && bt.slot == 0;
     }
     if (!automatic && requests.empty()) {
         for (const auto& it : pl.items)
@@ -358,6 +362,7 @@ bool run_playlist(const fs::path& path, std::vector<Request> requests, bool auto
             probe_options.disc_clip = true;
             const auto sample = scan_catalog(InputFiles(clip.stream,uint64_t(clip.first_packet)*192,uint64_t(clip.end_packet)*192), probe_options, CatalogMode::quick, [](const auto&){});
             for (auto& t : tracks) {
+                if (t.format.kind == 'c' || pl.tracks[t.absolute-1-unsigned(!pl.chapters.empty())].runs.front().first_item) continue;
                 auto match = std::find_if(sample.tracks.begin(), sample.tracks.end(), [&](const Track& p) {
                     return p.info.pid == t.info.pid && p.info.type == t.info.type;
                 });
@@ -367,6 +372,13 @@ bool run_playlist(const fs::path& path, std::vector<Request> requests, bool auto
             std::cerr << "Clip properties unavailable: " << e.what() << '\n';
         }
         list_tracks(tracks);
+        for (size_t i=0; i<pl.tracks.size(); ++i) {
+            const auto& runs = pl.tracks[i].runs;
+            if (runs.size()==1 && runs.front().positions.size()==pl.items.size()) continue;
+            std::cout << "Track " << i+1+unsigned(!pl.chapters.empty()) << " PlayItems:";
+            for (const auto& r : runs) std::cout << ' ' << r.first_item+1 << '-' << r.first_item+r.positions.size();
+            std::cout << '\n';
+        }
         return damaged;
     }
     auto plans = plan_outputs(path, tracks, std::move(requests), automatic, true);
@@ -375,15 +387,25 @@ bool run_playlist(const fs::path& path, std::vector<Request> requests, bool auto
     bool audio = false;
     const auto* first_media = tracks.data() + (pl.chapters.empty() ? 0 : 1);
     for (const auto& p : plans) {
-        for (const auto& o : outputs)
-            if (same_path(o->path, p.path)) throw std::runtime_error("Duplicate output: " + utf8(p.path));
-        auto& o = outputs.emplace_back(std::make_unique<Output>(p.path, *p.track, p.ext, warn));
+        auto open = [&](const fs::path& dest) -> Output& {
+            if (same_path(path,dest) || fs::is_directory(dest)) throw std::runtime_error("Invalid output destination: " + utf8(dest));
+            for (const auto& o : outputs)
+                if (same_path(o->path,dest)) throw std::runtime_error("Duplicate output: " + utf8(dest));
+            return *outputs.emplace_back(std::make_unique<Output>(dest,*p.track,p.ext,warn));
+        };
         if (p.track->format.kind == 'c') {
             const auto chapters = bd_chapter_text(pl);
-            o->writer.write({reinterpret_cast<const uint8_t*>(chapters.data()), chapters.size()});
+            open(p.path).writer.write({reinterpret_cast<const uint8_t*>(chapters.data()), chapters.size()});
         } else {
-            const size_t slot = static_cast<size_t>(p.track - first_media);
-            selected.push_back({slot, p.track->format.kind, &o->writer});
+            const auto& runs = pl.tracks[p.track-first_media].runs;
+            for (size_t i=0; i<runs.size(); ++i) {
+                auto dest = p.path;
+                if (runs.size()>1) {
+                    const auto tag = std::string(i<9 ? ".part0" : ".part") + std::to_string(i+1);
+                    dest = dest.parent_path()/path_from_utf8(utf8(dest.stem()) + tag + utf8(dest.extension()));
+                }
+                selected.push_back({&runs[i],p.track->format.kind,&open(dest).writer});
+            }
             audio |= p.track->format.kind == 'a';
         }
     }
@@ -438,7 +460,7 @@ int run(const std::vector<std::string>& args) {
     TransportOptions options;
     bool flags = true, automatic = false, list = false, scan = false, check = false;
     bool analyze = false, keep = false, split = true;
-    std::optional<unsigned> video, audio;
+    std::optional<unsigned> video, audio, angle;
     std::vector<std::string> positional;
     for (size_t i = 1; i < args.size(); ++i) {
         const auto& arg = args[i];
@@ -451,6 +473,11 @@ int run(const std::vector<std::string>& args) {
         else if (arg == "--analyze-delay") analyze = true;
         else if (arg == "--keep-delay") keep = true;
         else if (arg == "--no-split-on-config-change") split = false;
+        else if (arg == "--angle" || arg.starts_with("--angle=")) {
+            if (arg == "--angle" && ++i == args.size()) throw std::runtime_error("Missing --angle value");
+            angle = number(arg == "--angle" ? args[i] : arg.substr(8),255);
+            if (!*angle) throw std::runtime_error("Angle numbering starts at 1");
+        }
         else if (arg == "--video" || arg.starts_with("--video=") || arg == "--audio" || arg.starts_with("--audio=")) {
             auto& selected = arg.starts_with("--video") ? video : audio;
             const auto eq = arg.find('=');
@@ -472,6 +499,7 @@ int run(const std::vector<std::string>& args) {
     const bool playlist = members.size() == 1 && (disc || is_mpls(input));
     if (scan && (playlist || list || automatic || analyze))
         throw std::runtime_error("--scan is a full recording listing; use it with TS, M2TS or MMTS input");
+    if (angle && (!playlist || (disc && positional.size()==1))) throw std::runtime_error("--angle requires a selected Blu-ray title");
     if (playlist && (options.service || analyze || keep || video || audio))
         throw std::runtime_error("Service and delay options require a transport stream file");
     if (disc) {
@@ -537,7 +565,7 @@ int run(const std::vector<std::string>& args) {
         else if (warnings == 17) std::cerr << warning_label << " further messages suppressed\n";
     };
     if (playlist) {
-        const bool damaged = run_playlist(files.first(), std::move(requests), automatic, check, list, warn);
+        const bool damaged = run_playlist(files.first(), std::move(requests), automatic, check, list, warn,angle.value_or(1));
         return damaged || warnings ? 2 : 0;
     }
     const bool extracting = automatic || !requests.empty();

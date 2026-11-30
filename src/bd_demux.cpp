@@ -127,15 +127,22 @@ struct AudioJoin {
 
 void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& selected, const Warning& warn) {
     if (!pl.limitation.empty()) throw std::runtime_error("Unsupported playlist extraction: " + pl.limitation);
-    std::map<size_t, AudioJoin> audio_clocks;
+    std::map<const ElementaryWriter*, AudioJoin> audio_clocks;
     uint64_t title_time = 0;
     for (size_t index = 0; index < pl.items.size(); ++index) {
         const auto& item = pl.items[index];
         const bool seamless = index && item.connection != 1;
-        const bool joined = seamless || (index + 1 < pl.items.size() && pl.items[index + 1].connection != 1);
+        auto joined = [&](const BdRun& run) {
+            return (seamless && run.first_item < index) || (index+1 < run.first_item + run.positions.size() &&
+                                                           pl.items[index+1].connection != 1);
+        };
         const int64_t origin = (static_cast<int64_t>(title_time) - item.in) * 2;
         const int64_t midpoint90 = int64_t(item.in) + item.out;
         title_time += item.out - item.in;
+        std::vector<const BdSelection*> active;
+        for (const auto& s : selected)
+            if (index >= s.run->first_item && index-s.run->first_item < s.run->positions.size()) active.push_back(&s);
+        if (active.empty()) continue;
         const auto clip = resolve_clip(pl.path, item);
         if (std::filesystem::file_size(clip.stream) != clip.expected_bytes)
             throw std::runtime_error("M2TS length does not match CLPI: " + item.clip);
@@ -143,9 +150,10 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
         std::map<uint16_t, const StreamInfo*> streams;
         std::map<uint16_t, Cut> cuts;
         std::map<const ElementaryWriter*, uint64_t> start_bytes;
-        for (const auto& s : selected) {
-            const auto& info = item.streams.at(s.slot);
-            if (info.type == 0x83 && (joined || item.in != clip.start || item.out != clip.end))
+        for (const auto* selection : active) {
+            const auto& s = *selection;
+            const auto& info = item.streams.at(s.run->positions[index-s.run->first_item]);
+            if (info.type == 0x83 && (joined(*s.run) || item.in != clip.start || item.out != clip.end))
                 throw std::runtime_error("TrueHD/AC-3 extraction requires complete, independently connected PlayItems: " + item.clip);
             if (s.kind == 's' && (item.in != clip.start || item.out != clip.end))
                 throw std::runtime_error("Internal subtitle edits are unsupported: " + item.clip);
@@ -153,7 +161,7 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
             streams.emplace(info.pid, &info);
             start_bytes.emplace(s.writer, s.writer->bytes_written());
             s.writer->reset();
-            if (s.kind == 'a') audio_clocks[s.slot].begin(seamless);
+            if (s.kind == 'a') audio_clocks[s.writer].begin(seamless && s.run->first_item < index);
         }
         ElementaryConsumer media{
             [&](const std::vector<StreamInfo>& pmt) {
@@ -170,14 +178,14 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
                 const auto& info = *streams.at(pid);
                 try {
                     if (info.type == 0x80) {
-                        const bool trim = joined || item.in != clip.start || item.out != clip.end;
+                        const bool trim = joined(*s.run) || item.in != clip.start || item.out != clip.end;
                         for (const auto* dest : destinations)
                             dest->writer->write_bd_pcm(unit, time, trim ? std::optional(item.in) : std::nullopt,
                                                       trim ? std::optional(item.out) : std::nullopt);
                         return;
                     }
                     if (!cuts[pid].accept(item, clip, info, s.kind, unit, time)) return;
-                    if (joined && s.kind == 'a' && !audio_clocks[s.slot].accept(info, unit, time, origin)) return;
+                    if (joined(*s.run) && s.kind == 'a' && !audio_clocks[s.writer].accept(info, unit, time, origin)) return;
                 } catch (const std::runtime_error& error) {
                     throw std::runtime_error(item.clip + ".m2ts PID " + std::to_string(pid) + ": " + error.what());
                 }
@@ -194,10 +202,11 @@ void demux_playlist(const BdPlaylist& pl, const std::vector<BdSelection>& select
         Demuxer reader(options, warn, {}, &media);
         reader.read(InputFiles(clip.stream, uint64_t(clip.first_packet)*192, uint64_t(clip.end_packet)*192));
         if (!reader.has_pmt()) throw std::runtime_error("Missing Blu-ray PMT in " + item.clip);
-        for (const auto& s : selected) {
+        for (const auto* selection : active) {
+            const auto& s = *selection;
             if (s.kind != 's' && s.writer->bytes_written() == start_bytes.at(s.writer))
                 throw std::runtime_error("Selected A/V output has no units in PlayItem " + item.clip +
-                                         " on PID " + std::to_string(item.streams[s.slot].pid));
+                                         " on PID " + std::to_string(item.streams[s.run->positions[index-s.run->first_item]].pid));
         }
     }
 }

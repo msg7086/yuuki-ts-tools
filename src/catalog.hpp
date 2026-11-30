@@ -8,6 +8,7 @@ struct Track {
     unsigned absolute, by_type;
     std::string properties = {};
     unsigned audio_parts = 0;
+    bool primary_video_slot = false;
 };
 bool same_track(const StreamInfo& a, const StreamInfo& b);
 

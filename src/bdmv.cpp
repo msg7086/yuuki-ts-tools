@@ -55,7 +55,7 @@ void header(Fields& f, std::string_view magic) {
 void limit(BdPlaylist& pl, std::string reason) {
     if (pl.limitation.empty()) pl.limitation = std::move(reason);
 }
-void read_item(Fields item, BdPlaylist& pl) {
+void read_item(Fields item, BdPlaylist& pl, unsigned angle) {
     BdItem it{};
     it.clip = item.str(5);
     if (it.clip.find_first_not_of("0123456789") != it.clip.npos || item.str(4) != "M2TS")
@@ -75,10 +75,17 @@ void read_item(Fields item, BdPlaylist& pl) {
     }
     item.take(2);
     if (flags & 16) {
-        limit(pl, "multi-angle playlist");
-        auto angles = item.integer(1);
-        if (!angles) throw std::runtime_error("Invalid angle count");
-        item.take(1 + (angles - 1) * 10);
+        const auto count = item.integer(1);
+        if (!count || angle > count) throw std::runtime_error("Selected angle outside PlayItem angle list");
+        pl.angles = pl.angles ? std::min(pl.angles,count) : count;
+        item.take(1);
+        for (unsigned n = 2; n <= count; ++n) {
+            const auto name = item.str(5), codec = item.str(4);
+            const auto stc = item.integer(1);
+            if (name.find_first_not_of("0123456789") != name.npos || codec != "M2TS")
+                throw std::runtime_error("Invalid angle clip reference");
+            if (n == angle) { it.clip = name; it.stc = static_cast<uint8_t>(stc); }
+        }
     }
     auto stn = item.section(2);
     stn.take(2);
@@ -99,10 +106,7 @@ void read_item(Fields item, BdPlaylist& pl) {
                 } else limit(pl, "unknown STN stream entry type");
                 continue;
             }
-            it.attributes.push_back(static_cast<uint8_t>(group));
-            it.attributes.push_back(static_cast<uint8_t>(i));
-            it.attributes.push_back(static_cast<uint8_t>(attr.data.size()));
-            it.attributes.insert(it.attributes.end(), attr.data.begin(), attr.data.end());
+            std::vector<uint8_t> attributes(attr.data.begin(),attr.data.end());
             StreamInfo info{};
             info.pid = entry.integer(2);
             if (info.pid < 0x10 || info.pid >= 0x1fff || !pids.insert(info.pid).second)
@@ -113,15 +117,21 @@ void read_item(Fields item, BdPlaylist& pl) {
                 if (group == 1 || info.type == 0x92) attr.take(1);
                 info.language = attr.str(3);
             }
+            auto track = std::find_if(pl.tracks.begin(),pl.tracks.end(),[&](const BdTrack& t) {
+                return t.group == group && t.slot == i && t.info.type == info.type && t.info.language == info.language;
+            });
+            if (track == pl.tracks.end()) {
+                pl.tracks.push_back({info,group,i,{}});
+                track = std::prev(pl.tracks.end());
+            }
+            auto& runs = track->runs;
+            const auto index = pl.items.size();
+            if (runs.empty() || runs.back().first_item + runs.back().positions.size() != index ||
+                runs.back().attributes != attributes)
+                runs.push_back({index,{},std::move(attributes)});
+            runs.back().positions.push_back(it.streams.size());
             it.streams.push_back(std::move(info));
         }
-    }
-    if (!pl.items.empty()) {
-        const auto& first = pl.items.front().streams;
-        if (it.attributes != pl.items.front().attributes ||
-            !std::equal(first.begin(), first.end(), it.streams.begin(), it.streams.end(),
-                        [](const auto& a, const auto& b){ return a.type == b.type && a.language == b.language; }))
-            limit(pl, "primary track layout changes between PlayItems");
     }
     pl.duration += it.out - it.in;
     pl.items.push_back(std::move(it));
@@ -132,7 +142,7 @@ bool is_mpls(const fs::path& path) {
     const auto ext = utf8(path.extension());
     return ext == ".mpls" || ext == ".MPLS";
 }
-BdPlaylist read_playlist(const fs::path& path) {
+BdPlaylist read_playlist(const fs::path& path, unsigned angle) {
     auto bytes = metadata(path);
     Fields f{bytes};
     header(f, "MPLS");
@@ -168,8 +178,10 @@ BdPlaylist read_playlist(const fs::path& path) {
     std::vector<uint64_t> starts;
     for (unsigned i = 0; i < item_count; ++i) {
         starts.push_back(pl.duration);
-        read_item(list.section(2), pl);
+        read_item(list.section(2), pl, angle);
     }
+    if (!pl.angles) pl.angles = 1;
+    if (!angle || angle > pl.angles) throw std::runtime_error("Selected angle outside playlist");
     for (unsigned i = 0; i < subpaths; ++i) list.section(4);
     const auto count = marks.integer(2);
     for (unsigned i = 0; i < count; ++i) {
