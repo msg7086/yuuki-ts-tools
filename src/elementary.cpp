@@ -86,6 +86,7 @@ Format identify(const StreamInfo& info) {
         return {'?', "unsupported asset", ""};
     }
     switch (info.type) {
+    case 0xea: if (info.hdmv) return {'v', "VC-1", ".vc1"}; break;
     case 0x01: return {'v', "MPEG-1 video", ".m1v"};
     case 0x02: return {'v', "MPEG-2 video", ".m2v"};
     case 0x1b: return {'v', "AVC", ".h264"};

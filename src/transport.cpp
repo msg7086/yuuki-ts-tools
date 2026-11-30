@@ -327,7 +327,7 @@ void Demuxer::check_routes() {
     for (const auto& [pid, program] : checked_pmts_) {
         next[pid] = Kind::section;
         for (const auto& s : program.streams) {
-            const bool bd_pes = options_.disc_clip && ((s.type >= 0x80 && s.type <= 0x86) ||
+            const bool bd_pes = s.hdmv && ((s.type >= 0x80 && s.type <= 0x86) ||
                 s.type == 0x91 || s.type == 0x92 || s.type == 0xa1 || s.type == 0xa2 || s.type == 0xea);
             if (is_video(s.type) || is_audio(s.type) || s.type == 6 || s.type == 0x90 || bd_pes)
                 next[s.pid] = Kind::av;
@@ -429,8 +429,15 @@ void Demuxer::section(uint16_t pid, Bytes b) {
         size_t pos = 12 + (be16(b, 10) & 0x0fff);
         std::vector<StreamInfo> streams;
         if (pos > b.size() - 4) { warning_("Invalid PMT program descriptors"); return; }
+        bool hdmv = options_.disc_clip;
+        for (size_t d = 12; d < pos;) {
+            if (pos - d < 2 || size_t(b[d + 1]) + 2 > pos - d) { warning_("Truncated PMT program descriptor"); return; }
+            if (b[d] == 5 && b[d + 1] >= 4 && std::memcmp(b.data() + d + 2, "HDMV", 4) == 0) hdmv = true;
+            d += 2 + b[d + 1];
+        }
         while (pos + 5 <= b.size() - 4) {
             StreamInfo info{uint16_t(be16(b, pos + 1) & 0x1fff), b[pos]};
+            info.hdmv = hdmv && info.type >= 0x80;
             const size_t end = pos + 5 + (be16(b, pos + 3) & 0x0fff);
             if (end > b.size() - 4) { warning_("Invalid PMT ES descriptors"); return; }
             for (size_t d = pos + 5; d < end;) {
@@ -462,7 +469,7 @@ void Demuxer::section(uint16_t pid, Bytes b) {
         if (allow_preroll_) {
             if (packet_offset_ <= 2 * 1024 * 1024)
                 for (const auto& s : streams)
-                    if (is_audio(s.type) || is_video(s.type)) initial_ts_av_.push_back(s);
+                    if (is_audio(s.type) || is_video(s.type) || (s.hdmv && s.type == 0xea)) initial_ts_av_.push_back(s);
             allow_preroll_ = false;
         }
         auto next_kinds = kinds_;

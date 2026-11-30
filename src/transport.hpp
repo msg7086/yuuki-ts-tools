@@ -50,9 +50,10 @@ struct StreamInfo {
     int data_component = -1;
     std::string asset_type = {}; // MMTS four-character asset type; empty for TS.
     std::string language = {};
+    bool hdmv = false; // Blu-ray playlist or program registration descriptor.
     bool same_component(const StreamInfo& other) const {
         return pid == other.pid && type == other.type && component_tag == other.component_tag &&
-               data_component == other.data_component && asset_type == other.asset_type;
+               data_component == other.data_component && asset_type == other.asset_type && hdmv == other.hdmv;
     }
 };
 

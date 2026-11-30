@@ -43,6 +43,7 @@ AVC 在时序固定且无逐图像结构信令时显示标称帧率。HEVC 读�
 | --- | --- |
 | TS/M2TS MPEG-1 / MPEG-2 视频 | 分别为 `.m1v` / `.m2v` |
 | TS/M2TS AVC | `.h264`、`.avc` |
+| Blu-ray VC-1（直接打开 HDMV 片段或播放列表） | `.vc1`，保留原始视频码流 |
 | TS/M2TS HEVC，或广播 MMTS `hev1`（4 字节 NAL 长度、带内参数集） | `.hevc`、`.h265`，输出 Annex B |
 | TS/M2TS MPEG 音频、ADTS AAC、类型 0x81 的 AC-3 | 分别为 `.mpa`、`.aac`、`.ac3` |
 | TS/M2TS LOAS/LATM AAC | `.loas` 原载荷；支持的 AAC-LC 配置也可写为 `.aac`（ADTS） |

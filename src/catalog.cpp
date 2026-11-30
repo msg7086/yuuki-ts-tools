@@ -8,7 +8,7 @@
 
 namespace ts_tools {
 bool same_track(const StreamInfo& a, const StreamInfo& b) {
-    if (a.type != b.type || a.asset_type != b.asset_type || a.data_component != b.data_component ||
+    if (a.type != b.type || a.hdmv != b.hdmv || a.asset_type != b.asset_type || a.data_component != b.data_component ||
         a.component_tag != b.component_tag) return false;
     // A TS component tag can follow its stream to a new PID after a PMT change.
     return a.pid == b.pid || (a.asset_type.empty() && a.component_tag >= 0);

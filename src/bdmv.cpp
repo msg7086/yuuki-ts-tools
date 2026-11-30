@@ -98,6 +98,7 @@ void read_item(Fields item, BdPlaylist& pl) {
             if (info.pid < 0x10 || info.pid >= 0x1fff || !pids.insert(info.pid).second)
                 throw std::runtime_error("Invalid or duplicate primary PID");
             info.type = attr.integer(1);
+            info.hdmv = info.type >= 0x80;
             if (group != 0) {
                 if (group == 1 || info.type == 0x92) attr.take(1);
                 info.language = attr.str(3);

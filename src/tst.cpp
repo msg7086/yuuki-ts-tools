@@ -284,7 +284,6 @@ Format bd_format(const StreamInfo& info) {
     case 0x80: return {'a', "Blu-ray LPCM", ""};
     case 0x83: return {'a', "Dolby TrueHD", ""};
     case 0x84: return {'a', "Dolby Digital Plus", ""};
-    case 0xea: return {'v', "VC-1", ""};
     default: return identify(info);
     }
 }
