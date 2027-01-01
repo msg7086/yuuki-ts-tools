@@ -1,3 +1,12 @@
+yuuki-ts-tools (0.1.3) unstable; urgency=medium
+
+  * Warn instead of failing on HEVC streams with multiple temporal sublayers
+    during delay analysis.
+  * Report VUI color primaries/transfer/matrix and HEVC SEI 147 alternative
+    transfer characteristics when probing video tracks.
+
+ -- Xinyue Lu <i@7086.in>  Thu, 31 Dec 2026 22:25:33 -0800
+
 yuuki-ts-tools (0.1.2) unstable; urgency=medium
 
   * Support delay analysis for TS LOAS/LATM AAC (type 0x11) tracks.
