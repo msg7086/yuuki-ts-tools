@@ -1,0 +1,18 @@
+Source: yuuki-ts-tools
+Section: video
+Priority: optional
+Maintainer: Xinyue Lu <i@7086.in>
+Build-Depends: debhelper-compat (= 13), cmake (>= 3.20), g++ (>= 11)
+Standards-Version: 4.7.3
+Rules-Requires-Root: no
+
+Package: yuuki-ts-tools
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: inspect transport streams and extract tracks and broadcast subtitles
+ The tst command lists tracks, checks stream continuity, measures AAC delay
+ and extracts elementary streams from TS, M2TS and MMTS recordings. It also
+ reads Blu-ray playlists and exports chapters.
+ .
+ The ts2ass command converts ARIB B24 and TTML broadcast captions to
+ Advanced SubStation Alpha (ASS) subtitles, including batch conversion.

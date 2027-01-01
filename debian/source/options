@@ -1,0 +1,8 @@
+tar-ignore
+tar-ignore = build*
+tar-ignore = ts-samples
+tar-ignore = docs
+tar-ignore = tests
+tar-ignore = *.ts
+tar-ignore = *.m2ts
+tar-ignore = *.mmts

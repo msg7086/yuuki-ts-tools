@@ -1,0 +1,16 @@
+#!/usr/bin/make -f
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+
+ARIBCAPTION_SOURCE_DIR ?= $(CURDIR)/third_party/libaribcaption
+
+%:
+	dh $@ --buildsystem=cmake --builddirectory=build-debian
+
+override_dh_auto_configure:
+	@test -f "$(ARIBCAPTION_SOURCE_DIR)/src/decoder/b24_drcs_conv.cpp" || \
+		{ echo "Missing libaribcaption sources. Run sh debian/prepare-source first." >&2; exit 1; }
+	dh_auto_configure -- \
+		-DBUILD_SHARED_LIBS=OFF \
+		-DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+		-DFETCHCONTENT_SOURCE_DIR_ARIBCAPTION="$(ARIBCAPTION_SOURCE_DIR)"

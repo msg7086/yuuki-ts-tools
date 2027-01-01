@@ -1,0 +1,5 @@
+yuuki-ts-tools (0.1.0) unstable; urgency=medium
+
+  * Package tst and ts2ass together.
+
+ -- Xinyue Lu <i@7086.in>  Mon, 30 Nov 2026 04:30:00 -0800

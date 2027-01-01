@@ -1,0 +1,29 @@
+#!/bin/sh
+# Export the same decoder sources that CMake uses, before the offline build.
+set -eu
+
+cd "$(dirname "$0")/.."
+dest=third_party/libaribcaption
+revision=$(sed -n 's/^[[:space:]]*GIT_TAG[[:space:]]*\([0-9a-f]\{40\}\).*/\1/p' CMakeLists.txt)
+if [ "${#revision}" -ne 40 ]; then
+    echo "Cannot determine the pinned libaribcaption revision from CMakeLists.txt" >&2
+    exit 1
+fi
+if [ -d "$dest" ]; then
+    if [ -f "$dest/.ts-tools-revision" ] && [ "$(cat "$dest/.ts-tools-revision")" = "$revision" ]; then
+        exit 0
+    fi
+    echo "Existing $dest does not match $revision. Move it aside before preparing sources." >&2
+    exit 1
+fi
+
+tmp=$(mktemp -d third_party/.aribcaption.XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+git init --quiet --bare "$tmp/repo"
+git -C "$tmp/repo" fetch --depth=1 --no-tags https://github.com/xqq/libaribcaption.git "$revision"
+git -C "$tmp/repo" archive "$revision" -- CMakeLists.txt cmake include src \
+    libaribcaption.pc.in LICENSE README.md > "$tmp/source.tar"
+mkdir "$tmp/src"
+tar -xf "$tmp/source.tar" -C "$tmp/src"
+printf '%s\n' "$revision" > "$tmp/src/.ts-tools-revision"
+mv -T "$tmp/src" "$dest"
