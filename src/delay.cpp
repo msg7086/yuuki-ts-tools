@@ -1,5 +1,7 @@
 #include "delay.hpp"
+#include "cli_io.hpp"
 #include <algorithm>
+#include <iostream>
 
 namespace ts_tools {
 namespace {
@@ -12,6 +14,7 @@ struct Anchor {
 struct VideoStart {
     bool configuration = false, finished = false;
     bool vps = false, sps = false, pps = false;
+    bool multiple_sublayers = false;
     std::vector<uint8_t> tail;
     std::optional<Anchor> first;
     std::string reason;
@@ -44,10 +47,7 @@ struct VideoStart {
                 if (nal == 32) vps = true;
                 if (nal == 33) {
                     // sps_max_sub_layers_minus1 is in the first SPS payload byte.
-                    if (b[i+5] & 0x0e) {
-                        reason = "Video reference unverified for HEVC with multiple temporal sublayers";
-                        return;
-                    }
+                    if (b[i+5] & 0x0e) multiple_sublayers = true;
                     sps = true;
                 }
                 if (nal == 34) pps = true;
@@ -315,6 +315,8 @@ std::map<uint16_t, AudioDelay> analyze_delays(const InputFiles& input,
                 return !p.second.done();
             }));
     }});
+    if (picture.multiple_sublayers)
+        std::cerr << warning_label << " HEVC has multiple temporal sublayers; video reference assumes full-rate decoding\n";
     std::map<uint16_t, AudioDelay> results;
     for (auto& [pid, a] : starts) {
         auto& r = a.result;
