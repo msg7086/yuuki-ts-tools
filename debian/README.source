@@ -4,7 +4,6 @@ Building yuuki-ts-tools on Debian
 Run these commands from the project root on Debian 12 or later:
 
     sudo apt install build-essential debhelper cmake git ca-certificates
-    sh debian/prepare-source
     dpkg-buildpackage -b -us -uc -j4
     sudo apt install "../yuuki-ts-tools_$(dpkg-parsechangelog -S Version)_$(dpkg --print-architecture).deb"
 
@@ -12,15 +11,19 @@ The package installs /usr/bin/tst and /usr/bin/ts2ass. When transferring
 files from Windows without Git, restore the executable bit on debian/rules
 with chmod +x debian/rules before running dpkg-buildpackage.
 
-The preparation step downloads the libaribcaption revision pinned in
-CMakeLists.txt into third_party/libaribcaption. It can be repeated and is
-unnecessary when building from a prepared Debian source package. The build
-uses the project's extended DRCS table and modified TinyXML2 sources.
+From a fresh checkout, CMake fetches the pinned libaribcaption revision
+from GitHub during configuration. A clean build removes the downloaded
+copy in build-debian. The build uses the project's extended DRCS table
+and modified TinyXML2 sources.
 
-For an offline binary build with an existing checkout of that revision,
-skip the preparation step and pass its absolute path:
+For an offline binary build, point to an existing checkout of that revision:
 
     ARIBCAPTION_SOURCE_DIR=/path/to/libaribcaption dpkg-buildpackage -b -us -uc -j4
 
-To create a self-contained Debian source package, run sh debian/prepare-source
-in a clean checkout first, then run dpkg-buildpackage -S -us -uc.
+Alternatively, run sh debian/prepare-source once while online. It exports
+the pinned sources into third_party/libaribcaption, which survives clean
+builds. An explicit ARIBCAPTION_SOURCE_DIR takes precedence.
+
+To produce a self-contained source package for a network-isolated builder,
+run sh debian/prepare-source before dpkg-buildpackage -S -us -uc. Source
+packaging runs before CMake and only includes sources already on disk.

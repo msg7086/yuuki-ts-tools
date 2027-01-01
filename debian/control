@@ -2,7 +2,11 @@ Source: yuuki-ts-tools
 Section: video
 Priority: optional
 Maintainer: Xinyue Lu <i@7086.in>
-Build-Depends: debhelper-compat (= 13), cmake (>= 3.20), g++ (>= 11)
+Build-Depends: debhelper-compat (= 13),
+               ca-certificates,
+               cmake (>= 3.20),
+               g++ (>= 11),
+               git
 Standards-Version: 4.7.3
 Rules-Requires-Root: no
 
