@@ -9,10 +9,61 @@ namespace {
 constexpr size_t max_probe_nal = 64 * 1024;
 constexpr const char* invalid = "Invalid video sequence parameter set";
 
+std::string_view primaries_name(unsigned v) {
+    switch (v) {
+    case 1: return "bt709";
+    case 5: return "bt470bg";
+    case 6: return "smpte170m";
+    case 9: return "bt2020";
+    case 12: return "smpte432";
+    default: return {};
+    }
+}
+std::string_view transfer_name(unsigned v) {
+    switch (v) {
+    case 1: return "bt709";
+    case 6: return "smpte170m";
+    case 14: return "bt2020-10";
+    case 15: return "bt2020-12";
+    case 16: return "smpte2084";
+    case 18: return "arib-std-b67";
+    default: return {};
+    }
+}
+std::string_view matrix_name(unsigned v) {
+    switch (v) {
+    case 0: return "rgb";
+    case 1: return "bt709";
+    case 5: return "bt470bg";
+    case 6: return "smpte170m";
+    case 9: return "bt2020nc";
+    case 10: return "bt2020c";
+    default: return {};
+    }
+}
+std::string color_token(unsigned v, std::string_view name) {
+    return name.empty() ? std::to_string(v) : std::string(name);
+}
+
+struct ColorInfo {
+    bool present = false;
+    unsigned primaries = 2, transfer = 2, matrix = 2;
+    std::string describe() const {
+        if (!present) return {};
+        auto text = color_token(primaries, primaries_name(primaries)) + "/" +
+                    color_token(transfer, transfer_name(transfer)) + "/" +
+                    color_token(matrix, matrix_name(matrix));
+        if (transfer == 18) text += " (HLG)";
+        else if (transfer == 16) text += " (PQ)";
+        return text;
+    }
+};
+
 struct Picture {
     unsigned width, height;
     uint64_t scale = 0, interval = 0;
     bool per_field = false, picture_timing = false;
+    ColorInfo color{};
     void crop(Bits& b, unsigned chroma, unsigned field_factor) {
         if (!b.get(1)) return;
         const uint64_t left = b.ue(), right = b.ue(), top = b.ue(), bottom = b.ue();
@@ -25,20 +76,29 @@ struct Picture {
     std::string describe() const {
         auto text = std::to_string(width) + "x" + std::to_string(height);
         if (per_field) text += " per field";
-        if (!scale || !interval) return text + ", frame rate unknown";
-        const auto divisor = std::gcd(scale, interval);
-        text += ", " + std::to_string(scale / divisor);
-        if (interval != divisor) text += "/" + std::to_string(interval / divisor);
-        return text + " fps";
+        if (!scale || !interval) text += ", frame rate unknown";
+        else {
+            const auto divisor = std::gcd(scale, interval);
+            text += ", " + std::to_string(scale / divisor);
+            if (interval != divisor) text += "/" + std::to_string(interval / divisor);
+            text += " fps";
+        }
+        if (auto c = color.describe(); !c.empty()) text += ", " + c;
+        return text;
     }
 };
 
-void vui_signal(Bits& b) {
+void vui_signal(Bits& b, ColorInfo& color) {
     if (b.get(1) && b.get(8) == 255) b.skip(32); // extended SAR
     if (b.get(1)) b.skip(1); // overscan
     if (b.get(1)) {
         b.skip(4);
-        if (b.get(1)) b.skip(24); // colour description
+        if (b.get(1)) {
+            color.present = true;
+            color.primaries = b.get(8);
+            color.transfer = b.get(8);
+            color.matrix = b.get(8);
+        }
     }
     if (b.get(1)) { b.ue(); b.ue(); } // chroma sample locations
 }
@@ -97,7 +157,7 @@ Picture avc_picture(Bits& b) {
     Picture picture{width, map_height * field_factor};
     picture.crop(b, chroma, field_factor);
     if (!b.get(1)) return picture;
-    vui_signal(b);
+    vui_signal(b, picture.color);
     if (!b.get(1)) return picture;
     const uint64_t tick = b.get(32), scale = b.get(32);
     if (!b.get(1)) return picture; // timing clock without a fixed cadence
@@ -222,7 +282,7 @@ Picture hevc_picture(Bits& b) {
     }
     b.skip(2);
     if (!b.get(1)) return picture;
-    vui_signal(b);
+    vui_signal(b, picture.color);
     b.skip(1); // neutral_chroma_indication_flag
     picture.per_field = b.get(1);
     picture.picture_timing = b.get(1); // frame_field_info_present_flag
@@ -253,8 +313,22 @@ std::vector<uint8_t> unescape(Bytes payload) {
     return rbsp;
 }
 
-std::optional<unsigned> hevc_pic_struct(Bytes rbsp) {
-    if (rbsp.empty() || rbsp.back() != 0x80) return {};
+std::string format_alt_transfer(unsigned v) {
+    auto text = ", alt transfer " + color_token(v, transfer_name(v));
+    if (v == 18) text += " (HLG, SEI)";
+    else if (v == 16) text += " (PQ, SEI)";
+    else text += " (SEI)";
+    return text;
+}
+
+struct HevcSeiInfo {
+    std::optional<unsigned> pic_struct;
+    std::optional<unsigned> alt_transfer;
+};
+
+HevcSeiInfo hevc_prefix_sei(Bytes rbsp) {
+    HevcSeiInfo info;
+    if (rbsp.empty() || rbsp.back() != 0x80) return info;
     rbsp = rbsp.first(rbsp.size() - 1); // SEI messages are byte-aligned.
     auto number = [&](unsigned& value) {
         while (!rbsp.empty()) {
@@ -267,12 +341,20 @@ std::optional<unsigned> hevc_pic_struct(Bytes rbsp) {
     };
     while (!rbsp.empty()) {
         unsigned type = 0, size = 0;
-        if (!number(type) || !number(size) || size > rbsp.size()) return {};
-        if (type == 1 && size) return rbsp.front() >> 4; // picture timing SEI
+        if (!number(type) || !number(size) || size > rbsp.size()) return info;
+        if (type == 1 && size && !info.pic_struct) info.pic_struct = rbsp.front() >> 4; // picture timing SEI
+        else if (type == 147 && size && !info.alt_transfer) info.alt_transfer = rbsp.front(); // alternative transfer characteristics SEI
         rbsp = rbsp.subspan(size);
     }
-    return {};
+    return info;
 }
+}
+
+std::string VideoProbe::result() const {
+    auto text = (pic_struct_ && *pic_struct_ == 0 && !ordinary_frame_.empty()) ? ordinary_frame_ : dimensions_;
+    if (text.empty()) return {};
+    if (alt_transfer_) text += format_alt_transfer(*alt_transfer_);
+    return text;
 }
 
 bool VideoProbe::is_sps(uint8_t header) const {
@@ -281,12 +363,12 @@ bool VideoProbe::is_sps(uint8_t header) const {
 }
 
 bool VideoProbe::is_prefix_sei(uint8_t header) const {
-    return !ordinary_frame_.empty() && header == (39 << 1);
+    return hevc_ && !dimensions_.empty() && header == (39 << 1);
 }
 
 bool VideoProbe::ends_timing_search(uint8_t header) const {
     const auto type = header >> 1;
-    return !ordinary_frame_.empty() && (type < 34 || (type >= 35 && type <= 37));
+    return hevc_ && !dimensions_.empty() && (type < 34 || (type >= 35 && type <= 37));
 }
 
 std::string VideoProbe::parse(Bytes nal) {
@@ -294,9 +376,10 @@ std::string VideoProbe::parse(Bytes nal) {
     if (nal.size() <= header || nal.size() > max_probe_nal) return {};
     if (is_prefix_sei(nal[0])) {
         if ((nal[1] & 0xf8) || !(nal[1] & 7)) return {};
-        const auto structure = hevc_pic_struct(unescape(nal.subspan(2)));
-        if (!structure) return {};
-        return *structure == 0 ? ordinary_frame_ : dimensions_;
+        const auto sei = hevc_prefix_sei(unescape(nal.subspan(2)));
+        if (sei.pic_struct && !pic_struct_) pic_struct_ = sei.pic_struct;
+        if (sei.alt_transfer && !alt_transfer_) alt_transfer_ = sei.alt_transfer;
+        return {}; // Wait for the first slice so separate prefix SEIs (e.g. type 147) are included.
     }
     if (!is_sps(nal[0]) || (hevc_ && nal[1] != 1)) return {};
     auto rbsp = unescape(nal.subspan(header));
@@ -305,10 +388,12 @@ std::string VideoProbe::parse(Bytes nal) {
         Bits bits(rbsp, invalid);
         bits.discard_trailing_bits(1 + std::countr_zero(rbsp.back()));
         auto picture = hevc_ ? hevc_picture(bits) : avc_picture(bits);
-        if (picture.picture_timing && picture.scale && picture.interval) {
-            // H.265 Table E.7: repeated fields or pictures span multiple HRD intervals.
-            ordinary_frame_ = picture.describe() + " (first picture)";
-            picture.interval = 0;
+        if (hevc_) {
+            if (picture.picture_timing && picture.scale && picture.interval) {
+                // H.265 Table E.7: repeated fields or pictures span multiple HRD intervals.
+                ordinary_frame_ = picture.describe() + " (first picture)";
+                picture.interval = 0;
+            }
             dimensions_ = picture.describe();
             return {};
         }
@@ -325,7 +410,7 @@ std::string VideoProbe::read(Bytes unit) {
                              uint32_t(unit[2]) << 8 | unit[3];
             if (!n || n > unit.size() - 4) break;
             unit = unit.subspan(4);
-            if (ends_timing_search(unit.front())) return dimensions_;
+            if (ends_timing_search(unit.front())) return result();
             if (is_sps(unit.front()) || is_prefix_sei(unit.front())) {
                 auto info = parse(unit.first(n));
                 if (!info.empty()) return info;
@@ -334,13 +419,13 @@ std::string VideoProbe::read(Bytes unit) {
         }
         if (!unit.empty()) {
             reset(); // A malformed MFU may hide an access-unit boundary.
-            return dimensions_;
+            return result();
         }
         return {};
     }
     // Annex B start codes and the SPS itself may both straddle PES boundaries.
     for (const auto byte : unit) {
-        if (header_next_ && ends_timing_search(byte)) return dimensions_;
+        if (header_next_ && ends_timing_search(byte)) return result();
         if (byte == 0) { zeros_ = std::min(zeros_ + 1, 3u); continue; }
         if (byte == 1 && zeros_ >= 2) {
             auto info = parse(nal_);
@@ -364,6 +449,8 @@ std::string VideoProbe::read(Bytes unit) {
 
 void VideoProbe::reset() {
     ordinary_frame_.clear();
+    pic_struct_.reset();
+    alt_transfer_.reset();
     nal_.clear();
     header_next_ = false;
     zeros_ = 0;
@@ -371,6 +458,6 @@ void VideoProbe::reset() {
 
 std::string VideoProbe::finish(bool nal_complete) {
     auto info = nal_complete ? parse(nal_) : std::string{};
-    return info.empty() ? dimensions_ : info;
+    return info.empty() ? result() : info;
 }
 }

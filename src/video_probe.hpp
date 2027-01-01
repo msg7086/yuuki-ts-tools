@@ -15,9 +15,11 @@ private:
     unsigned zeros_ = 0;
     std::vector<uint8_t> nal_;
     std::string dimensions_, ordinary_frame_;
+    std::optional<unsigned> pic_struct_, alt_transfer_;
     bool is_sps(uint8_t header) const;
     bool is_prefix_sei(uint8_t header) const;
     bool ends_timing_search(uint8_t header) const;
+    std::string result() const;
     std::string parse(Bytes nal);
 };
 }
