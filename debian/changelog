@@ -1,3 +1,10 @@
+yuuki-ts-tools (0.1.1) unstable; urgency=medium
+
+  * Bound pre-demux scans with --scan[=SIZE] (default 16 MiB / 1 s).
+  * Show extraction progress on stderr when attached to a terminal.
+
+ -- Xinyue Lu <i@7086.in>  Thu, 31 Dec 2026 18:38:56 -0800
+
 yuuki-ts-tools (0.1.0) unstable; urgency=medium
 
   * Package tst and ts2ass together.
