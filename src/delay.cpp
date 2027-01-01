@@ -246,11 +246,38 @@ std::map<uint16_t, AudioDelay> analyze_delays(const InputFiles& input,
     if (video.asset_type == "hev1") return analyze_mmt_delays(input, options, video, audio, probe_bytes);
     VideoStart picture;
     std::map<uint16_t, AudioStart> starts;
-    for (const auto& a : audio) starts.try_emplace(a.pid);
+    struct LatmStart {
+        std::optional<uint64_t> offset;
+        std::optional<unsigned> segment;
+        std::unique_ptr<ElementaryWriter> reader;
+        AudioDelay result;
+        bool done() const { return !result.reason.empty() || (offset && reader->part_pts(0)); }
+    };
+    std::map<uint16_t, LatmStart> latm_starts;
+    uint64_t current_offset = 0;
+    unsigned current_segment = 0;
+    for (const auto& a : audio) {
+        if (a.type == 0x11) {
+            auto& l = latm_starts[a.pid];
+            l.reader = std::make_unique<ElementaryWriter>(identify(a),
+                [&l, &current_offset, &current_segment](AacLayout layout, size_t index) -> std::ostream* {
+                    if (index == 0) {
+                        if (layout.profile != 2 || !layout.rate || !layout.channels)
+                            l.result.reason = "Expected configured LOAS/LATM AAC-LC";
+                        l.offset = current_offset;
+                        l.segment = current_segment;
+                    }
+                    return nullptr;
+                }, [](const std::string&) {});
+        } else {
+            starts.try_emplace(a.pid);
+        }
+    }
     std::set<uint16_t> routed;
     auto interested = [&](uint16_t pid) {
         if (!routed.contains(pid)) return false;
         if (pid == video.pid) return !picture.finished && picture.reason.empty();
+        if (auto it = latm_starts.find(pid); it != latm_starts.end()) return !it->second.done();
         const auto& a = starts.at(pid);
         return !a.first && a.result.reason.empty();
     };
@@ -265,16 +292,27 @@ std::map<uint16_t, AudioDelay> analyze_delays(const InputFiles& input,
         [&](uint16_t pid) {
             if (pid == video.pid && !picture.finished) picture.reason = "Discontinuity at video start";
             if (starts.contains(pid) && !starts[pid].first) starts[pid].result.reason = "Discontinuity at audio start";
+            if (auto it = latm_starts.find(pid); it != latm_starts.end() && !it->second.done())
+                it->second.result.reason = "Discontinuity at audio start";
         },
         [&](uint16_t pid, Bytes bytes, const PacketTime& t) {
             if (pid == video.pid) picture.observe(video.type, bytes, t);
-            else starts.at(pid).observe(bytes, t);
+            else if (auto it = latm_starts.find(pid); it != latm_starts.end()) {
+                current_offset = t.offset;
+                current_segment = t.segment;
+                it->second.reader->write(bytes, t);
+            } else {
+                starts.at(pid).observe(bytes, t);
+            }
         }};
     Demuxer reader(options, [](const std::string&) {}, {}, &head);
     reader.read(input, {probe_bytes, [&] {
         return !picture.reason.empty() || (picture.finished &&
             std::none_of(starts.begin(), starts.end(), [&](const auto& p) {
                 return !p.second.first && p.second.result.reason.empty();
+            }) &&
+            std::none_of(latm_starts.begin(), latm_starts.end(), [&](const auto& p) {
+                return !p.second.done();
             }));
     }});
     std::map<uint16_t, AudioDelay> results;
@@ -288,6 +326,21 @@ std::map<uint16_t, AudioDelay> analyze_delays(const InputFiles& input,
             else {
                 r.audio_pts = a.first->pts; r.video_pts = picture.first->pts;
                 r.audio_offset = a.first->offset; r.video_offset = picture.first->offset;
+                r.value = r.audio_pts - r.video_pts;
+            }
+        }
+        results.emplace(pid, std::move(r));
+    }
+    for (auto& [pid, l] : latm_starts) {
+        auto& r = l.result;
+        if (!picture.reason.empty()) r.reason = picture.reason;
+        if (r.reason.empty()) {
+            if (!picture.finished || !picture.first) r.reason = "No complete timestamped random-access GOP in probe";
+            else if (!l.offset || !l.reader->part_pts(0)) r.reason = "No timestamp for first configured LOAS/LATM AAC frame in probe";
+            else if (picture.first->segment != *l.segment) r.reason = "Starts are in different clock segments";
+            else {
+                r.audio_pts = *l.reader->part_pts(0); r.video_pts = picture.first->pts;
+                r.audio_offset = *l.offset; r.video_offset = picture.first->offset;
                 r.value = r.audio_pts - r.video_pts;
             }
         }

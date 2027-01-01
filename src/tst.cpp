@@ -254,7 +254,7 @@ Delays measure(const InputFiles& input, const TransportOptions& options, const C
             [&](const Track& item) { return item.info.pid == t.info.pid || item.info.pid == v.info.pid; }) != 2)
             results[t.absolute].reason = "PID reused within recording; ambiguous start";
         else if (catalog.format == "MMTS" ? (v.info.asset_type != "hev1" || t.info.asset_type != "mp4a") :
-                 ((v.info.type != 2 && v.info.type != 0x24) || t.info.type != 15))
+                 ((v.info.type != 2 && v.info.type != 0x24) || (t.info.type != 15 && t.info.type != 0x11)))
             results[t.absolute].reason = "Unsupported delay analysis for this codec pair";
         else {
             supported.push_back(t.info);
@@ -751,7 +751,7 @@ int run(const std::vector<std::string>& args) {
         const auto& t = *p.track;
         if (t.format.kind != 'a') continue;
         has_audio = true;
-        if (keep || video || (catalog.format != "MMTS" && supported_video && t.info.type == 15))
+        if (keep || video || (catalog.format != "MMTS" && supported_video && (t.info.type == 15 || t.info.type == 0x11)))
             wanted.insert(t.absolute);
         else std::cerr << "Track " << t.absolute << ": native audio, delay compensation unavailable for this pair\n";
     }
@@ -775,11 +775,15 @@ int run(const std::vector<std::string>& args) {
             std::cout << "Track " << p.track->absolute << ": using native MMTS audio timing\n";
         if (it != delays.end() && catalog.format != "MMTS") {
             const auto& d = it->second;
-            const double frame_us = 1000000.0 * d.header.samples / d.header.rate;
-            const int64_t frames = keep ? 0 : std::llround(*d.value / frame_us);
-            o->writer.adjust_adts(d.header, d.leading_bytes, frames);
-            if (!keep) std::cout << "Track " << p.track->absolute << ": " << frames
-                << " AAC frames planned, residual " << delay_ms(*d.value - std::llround(frames * frame_us)) << " ms\n";
+            if (p.track->info.type == 0x11) {
+                if (!keep) std::cout << "Track " << p.track->absolute << ": using native LOAS/LATM audio timing\n";
+            } else {
+                const double frame_us = 1000000.0 * d.header.samples / d.header.rate;
+                const int64_t frames = keep ? 0 : std::llround(*d.value / frame_us);
+                o->writer.adjust_adts(d.header, d.leading_bytes, frames);
+                if (!keep) std::cout << "Track " << p.track->absolute << ": " << frames
+                    << " AAC frames planned, residual " << delay_ms(*d.value - std::llround(frames * frame_us)) << " ms\n";
+            }
         }
         outputs.push_back(std::move(o));
     }
