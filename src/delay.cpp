@@ -172,7 +172,7 @@ struct AudioStart {
 };
 
 std::map<uint16_t, AudioDelay> analyze_mmt_delays(const InputFiles& input, const TransportOptions& options,
-        const StreamInfo& video, const std::vector<StreamInfo>& audio) {
+        const StreamInfo& video, const std::vector<StreamInfo>& audio, uint64_t probe_bytes) {
     MmtVideoStart picture;
     struct Audio {
         std::optional<uint64_t> offset;
@@ -215,7 +215,7 @@ std::map<uint16_t, AudioDelay> analyze_mmt_delays(const InputFiles& input, const
         [&](uint16_t, Bytes b, uint64_t pos, MmtVideoClock clock) { picture.observe(b,pos,clock); }
     };
     Demuxer reader(options, [](const std::string&) {}, {}, &head);
-    reader.read(input, {16*1024*1024, [&] {
+    reader.read(input, {probe_bytes, [&] {
         return !picture.reason.empty() || (picture.finished &&
             std::none_of(starts.begin(), starts.end(), [&](const auto& p) { return need_audio(p.second); }));
     }});
@@ -241,8 +241,9 @@ std::map<uint16_t, AudioDelay> analyze_mmt_delays(const InputFiles& input, const
 int64_t delay_ms(Time delay) { return (delay + (delay < 0 ? -500 : 500)) / 1000; }
 
 std::map<uint16_t, AudioDelay> analyze_delays(const InputFiles& input,
-        const TransportOptions& options, const StreamInfo& video, const std::vector<StreamInfo>& audio) {
-    if (video.asset_type == "hev1") return analyze_mmt_delays(input,options,video,audio);
+        const TransportOptions& options, const StreamInfo& video, const std::vector<StreamInfo>& audio,
+        uint64_t probe_bytes) {
+    if (video.asset_type == "hev1") return analyze_mmt_delays(input, options, video, audio, probe_bytes);
     VideoStart picture;
     std::map<uint16_t, AudioStart> starts;
     for (const auto& a : audio) starts.try_emplace(a.pid);
@@ -270,7 +271,12 @@ std::map<uint16_t, AudioDelay> analyze_delays(const InputFiles& input,
             else starts.at(pid).observe(bytes, t);
         }};
     Demuxer reader(options, [](const std::string&) {}, {}, &head);
-    reader.read(input, {16 * 1024 * 1024});
+    reader.read(input, {probe_bytes, [&] {
+        return !picture.reason.empty() || (picture.finished &&
+            std::none_of(starts.begin(), starts.end(), [&](const auto& p) {
+                return !p.second.first && p.second.result.reason.empty();
+            }));
+    }});
     std::map<uint16_t, AudioDelay> results;
     for (auto& [pid, a] : starts) {
         auto& r = a.result;

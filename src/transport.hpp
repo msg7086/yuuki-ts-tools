@@ -86,6 +86,7 @@ struct ElementaryConsumer {
 struct ReadLimits {
     uint64_t bytes = UINT64_MAX;
     std::function<bool()> stop = {}; // Checked between input blocks, after their packets are processed.
+    std::function<void(uint64_t)> on_progress = {}; // Called with cumulative bytes read after each block.
 };
 
 class Demuxer {

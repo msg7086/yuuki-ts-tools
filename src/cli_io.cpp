@@ -47,6 +47,16 @@ bool uses_color(const std::ostream& out) {
 }
 }
 
+bool is_terminal(const std::ostream& out) {
+    if (&out != &std::cout && &out != &std::cerr) return false;
+#ifdef _WIN32
+    DWORD mode = 0;
+    return GetConsoleMode(GetStdHandle(&out == &std::cout ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE), &mode) != 0;
+#else
+    return isatty(&out == &std::cout ? STDOUT_FILENO : STDERR_FILENO) != 0;
+#endif
+}
+
 std::ostream& operator<<(std::ostream& out, DiagnosticLabel label) {
     if (!uses_color(out)) return out << label.text;
     return out << (label.severity == Severity::error ? "\x1b[31m" : "\x1b[33m") << label.text << "\x1b[39m";

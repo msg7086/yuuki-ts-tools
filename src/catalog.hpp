@@ -1,5 +1,7 @@
 #pragma once
 #include "elementary.hpp"
+#include <chrono>
+#include <optional>
 
 namespace ts_tools {
 struct Track {
@@ -20,6 +22,12 @@ struct Catalog {
     std::set<uint16_t> services;
     uint64_t bytes_read;
 };
-enum class CatalogMode { quick, scan, inventory };
-Catalog scan_catalog(const InputFiles& input, TransportOptions options, CatalogMode mode, const Warning& warn);
+struct ScanOptions {
+    uint64_t max_bytes = 16 * 1024 * 1024;
+    std::optional<std::chrono::milliseconds> timeout = std::chrono::seconds(1);
+    bool list_parts = false;
+    bool wait_private = false;
+    bool stop_when_ready = true;
+};
+Catalog scan_catalog(const InputFiles& input, TransportOptions options, const ScanOptions& scan, const Warning& warn);
 }

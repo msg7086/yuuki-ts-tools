@@ -6,10 +6,14 @@
 #include "delay.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <chrono>
 #include <cmath>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 
 namespace fs = std::filesystem;
@@ -35,7 +39,9 @@ Selectors: 1:, 2:, ... in listing order, or v:, a:, s: and v2:, a2:, s2:, ...
 The output extension selects the elementary stream format. List tracks to see
 available extensions. MPEG-2/HEVC + ADTS AAC uses delay compensation.
 --list (default) probes up to 16 MiB or 1 second of a recording, whichever comes first.
---scan reads the whole recording to list late tracks and AAC configuration changes.
+--scan[=SIZE] sets the probe size (e.g. 64M, 1G, or -1 for the whole recording).
+  Without SIZE, --scan reads the whole recording. With listing output it also lists
+  late tracks and AAC configuration changes.
 --demux extracts the first video and all supported audio and subtitle tracks.
 --check scans all TS/M2TS PIDs or MMTS packet IDs, including main-clip access-point windows of Blu-ray titles.
 --analyze-delay reports AAC timing without extracting files.
@@ -136,8 +142,103 @@ const Track* reference_video(const Catalog& catalog, std::optional<unsigned> num
 
 using Delays = std::map<unsigned, AudioDelay>;
 
+bool ascii_equal_ci(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const char x = a[i] >= 'A' && a[i] <= 'Z' ? char(a[i] - 'A' + 'a') : a[i];
+        const char y = b[i] >= 'A' && b[i] <= 'Z' ? char(b[i] - 'A' + 'a') : b[i];
+        if (x != y) return false;
+    }
+    return true;
+}
+
+uint64_t parse_scan_size(std::string_view text) {
+    if (text == "-1") return UINT64_MAX;
+    size_t digits = 0;
+    while (digits < text.size() && text[digits] >= '0' && text[digits] <= '9') ++digits;
+    if (!digits) throw std::runtime_error("Invalid --scan size: " + std::string(text));
+    uint64_t value = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + digits, value, 10);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + digits || !value)
+        throw std::runtime_error("Invalid --scan size: " + std::string(text));
+    const auto suffix = text.substr(digits);
+    uint64_t unit = 1;
+    if (suffix.empty() || ascii_equal_ci(suffix, "b")) unit = 1;
+    else if (ascii_equal_ci(suffix, "k") || ascii_equal_ci(suffix, "kib")) unit = uint64_t{1} << 10;
+    else if (ascii_equal_ci(suffix, "m") || ascii_equal_ci(suffix, "mib")) unit = uint64_t{1} << 20;
+    else if (ascii_equal_ci(suffix, "g") || ascii_equal_ci(suffix, "gib")) unit = uint64_t{1} << 30;
+    else if (ascii_equal_ci(suffix, "kb")) unit = 1000;
+    else if (ascii_equal_ci(suffix, "mb")) unit = 1000'000;
+    else if (ascii_equal_ci(suffix, "gb")) unit = 1000'000'000;
+    else throw std::runtime_error("Invalid --scan size unit: " + std::string(text));
+    if (value > (UINT64_MAX - 1) / unit) throw std::runtime_error("--scan size too large: " + std::string(text));
+    return value * unit;
+}
+
+bool is_scan_size_token(std::string_view text) {
+    try {
+        (void)parse_scan_size(text);
+        return true;
+    } catch (const std::runtime_error&) {
+        return false;
+    }
+}
+
+std::string format_bytes_gib(uint64_t bytes) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(bytes >= (uint64_t{1} << 30) ? 1 : 2);
+    if (bytes >= (uint64_t{1} << 30)) out << (double(bytes) / double(uint64_t{1} << 30)) << " GiB";
+    else if (bytes >= (uint64_t{1} << 20)) out << (double(bytes) / double(uint64_t{1} << 20)) << " MiB";
+    else out << bytes << " B";
+    return out.str();
+}
+
+struct ProgressReporter {
+    using Clock = std::chrono::steady_clock;
+    uint64_t total = 0;
+    bool enabled = false;
+    bool printed = false;
+    Clock::time_point start = Clock::now();
+    Clock::time_point last = start;
+
+    explicit ProgressReporter(uint64_t total_bytes)
+        : total(total_bytes), enabled(is_terminal(std::cerr) && total_bytes > 0) {}
+    ~ProgressReporter() { finish(); }
+
+    void update(uint64_t done, bool force = false) {
+        if (!enabled) return;
+        const auto now = Clock::now();
+        if (!force && printed && now - last < std::chrono::milliseconds(300)) return;
+        last = now;
+        const double elapsed = std::max(0.001, std::chrono::duration<double>(now - start).count());
+        const double speed_mib = (double(done) / double(uint64_t{1} << 20)) / elapsed;
+        const double pct = std::min(100.0, 100.0 * double(done) / double(total));
+        std::ostringstream line;
+        line << "\rReading: " << format_bytes_gib(done) << " / " << format_bytes_gib(total)
+             << " (" << std::fixed << std::setprecision(1) << pct << "%)  "
+             << std::setprecision(speed_mib >= 100.0 ? 0 : 1) << speed_mib << " MiB/s";
+        if (done > 0 && done < total) {
+            const uint64_t eta = static_cast<uint64_t>((double(total - done) / double(done)) * elapsed);
+            const uint64_t h = eta / 3600, m = (eta % 3600) / 60, s = eta % 60;
+            line << "  ETA ";
+            if (h) line << h << ':' << std::setw(2) << std::setfill('0') << m << ':' << std::setw(2) << s;
+            else line << std::setw(2) << std::setfill('0') << m << ':' << std::setw(2) << s;
+        }
+        line << "   ";
+        std::cerr << line.str() << std::flush;
+        printed = true;
+    }
+
+    void finish() {
+        if (enabled && printed) {
+            std::cerr << '\n' << std::flush;
+            printed = false;
+        }
+    }
+};
+
 Delays measure(const InputFiles& input, const TransportOptions& options, const Catalog& catalog,
-               std::optional<unsigned> video, const std::set<unsigned>& wanted) {
+               std::optional<unsigned> video, const std::set<unsigned>& wanted, uint64_t probe_bytes = 16 * 1024 * 1024) {
     const Track* reference = reference_video(catalog, video);
     Delays results;
     if (!reference) {
@@ -161,7 +262,7 @@ Delays measure(const InputFiles& input, const TransportOptions& options, const C
         }
     }
     if (!supported.empty()) {
-        for (auto& [pid, result] : analyze_delays(input, options, v.info, supported))
+        for (auto& [pid, result] : analyze_delays(input, options, v.info, supported, probe_bytes))
             results.emplace(indexes.at(pid), std::move(result));
     }
     return results;
@@ -216,7 +317,8 @@ std::string output_extension(const fs::path& path) {
 }
 
 std::vector<Planned> plan_outputs(const InputFiles& input, const std::vector<Track>& tracks,
-                     std::vector<Request> requests, bool automatic, bool in_current_dir = false) {
+                     std::vector<Request> requests, bool automatic, bool in_current_dir = false,
+                     std::optional<uint64_t> probe_bytes = std::nullopt) {
     std::vector<Planned> outputs;
     if (automatic) {
         for (const auto& t : tracks) {
@@ -238,7 +340,13 @@ std::vector<Planned> plan_outputs(const InputFiles& input, const std::vector<Tra
         const auto it = std::find_if(tracks.begin(), tracks.end(), [&](const Track& t) {
             return r.kind ? t.format.kind == r.kind && t.by_type == r.index : t.absolute == r.index;
         });
-        if (it == tracks.end()) throw std::runtime_error("No matching track for output: " + utf8(r.path));
+        if (it == tracks.end()) {
+            std::string message = "No matching track for output: " + utf8(r.path);
+            if (probe_bytes)
+                message += " (within " + format_bytes_gib(*probe_bytes) +
+                           " probe). Try a larger --scan=SIZE or --scan=-1";
+            throw std::runtime_error(message);
+        }
         auto ext = output_extension(r.path);
         if (auto error = conversion_error(it->format, ext); !error.empty()) throw std::runtime_error(error);
         if (input.contains(r.path) || fs::is_directory(r.path))
@@ -279,8 +387,13 @@ void extract_media(const InputFiles& input, const TransportOptions& options, Out
                 o->writer.write(bytes, time);
             }
         }};
+    ProgressReporter progress(input.total_size());
+    ReadLimits limits;
+    limits.on_progress = [&](uint64_t bytes) { progress.update(bytes); };
     Demuxer extract(options, warn, {}, &media);
-    extract.read(input);
+    extract.read(input, limits);
+    progress.update(extract.bytes_read(), true);
+    progress.finish();
 }
 
 Format bd_format(const StreamInfo& info) {
@@ -365,7 +478,7 @@ bool run_playlist(const fs::path& path, std::vector<Request> requests, bool auto
             const auto clip = resolve_clip(path, pl.items.front());
             TransportOptions probe_options;
             probe_options.disc_clip = true;
-            const auto sample = scan_catalog(InputFiles(clip.stream,uint64_t(clip.first_packet)*192,uint64_t(clip.end_packet)*192), probe_options, CatalogMode::quick, [](const auto&){});
+            const auto sample = scan_catalog(InputFiles(clip.stream,uint64_t(clip.first_packet)*192,uint64_t(clip.end_packet)*192), probe_options, {}, [](const auto&){});
             for (auto& t : tracks) {
                 if (t.format.kind == 'c' || pl.tracks[t.absolute-1-unsigned(!pl.chapters.empty())].runs.front().first_item) continue;
                 auto match = std::find_if(sample.tracks.begin(), sample.tracks.end(), [&](const Track& p) {
@@ -463,8 +576,9 @@ bool is_raw_destination(const InputFiles& files, const std::string& arg) {
 
 int run(const std::vector<std::string>& args) {
     TransportOptions options;
-    bool flags = true, automatic = false, list = false, scan = false, check = false;
+    bool flags = true, automatic = false, list = false, check = false;
     bool analyze = false, keep = false, split = true;
+    std::optional<uint64_t> scan_limit;
     std::optional<unsigned> video, audio, angle;
     std::vector<std::string> positional;
     for (size_t i = 1; i < args.size(); ++i) {
@@ -473,7 +587,11 @@ int run(const std::vector<std::string>& args) {
         else if (arg == "--") flags = false;
         else if (arg == "-h" || arg == "--help") { std::cout << help; return 0; }
         else if (arg == "--list") list = true;
-        else if (arg == "--scan") scan = true;
+        else if (arg == "--scan") {
+            if (i + 1 < args.size() && is_scan_size_token(args[i + 1])) scan_limit = parse_scan_size(args[++i]);
+            else scan_limit = UINT64_MAX;
+        }
+        else if (arg.starts_with("--scan=")) scan_limit = parse_scan_size(arg.substr(7));
         else if (arg == "--check") check = true;
         else if (arg == "--analyze-delay") analyze = true;
         else if (arg == "--keep-delay") keep = true;
@@ -502,8 +620,9 @@ int run(const std::vector<std::string>& args) {
     auto& input = members.front();
     const bool disc = members.size() == 1 && fs::is_directory(input);
     const bool playlist = members.size() == 1 && (disc || is_mpls(input));
-    if (scan && (playlist || list || automatic || analyze))
-        throw std::runtime_error("--scan is a full recording listing; use it with TS, M2TS or MMTS input");
+    const bool scan = scan_limit.has_value();
+    if (scan && (playlist || list))
+        throw std::runtime_error("--scan cannot be combined with --list or Blu-ray playlist input");
     if (angle && (!playlist || (disc && positional.size()==1))) throw std::runtime_error("--angle requires a selected Blu-ray title");
     if (playlist && (options.service || analyze || keep || video || audio))
         throw std::runtime_error("Service and delay options require a transport stream file");
@@ -561,8 +680,8 @@ int run(const std::vector<std::string>& args) {
         }
         requests.push_back(parse_request(arg.substr(0, colon), path_from_utf8(path)));
     }
-    if ((automatic && list) || (!requests.empty() && (automatic || list || scan)))
-        throw std::runtime_error("Choose one of --list, --scan, --demux, or explicit outputs");
+    if ((automatic && list) || (!requests.empty() && (automatic || list)))
+        throw std::runtime_error("Choose one of --list, --demux, or explicit outputs");
 
     unsigned warnings = 0;
     Warning warn = [&](const std::string& message) {
@@ -587,8 +706,18 @@ int run(const std::vector<std::string>& args) {
         damaged = report.summary(std::cout);
         if (!extracting && !list && !scan && !analyze) return damaged ? 2 : 0;
     }
-    const auto mode = extracting || analyze ? CatalogMode::inventory : scan ? CatalogMode::scan : CatalogMode::quick;
-    const Catalog catalog = scan_catalog(files, options, mode, extracting ? Warning([](const std::string&) {}) : warn);
+    const bool wants_private = std::any_of(requests.begin(), requests.end(),
+                                           [](const Request& r) { return r.kind == 's'; });
+    ScanOptions scan_options;
+    if (scan_limit) {
+        scan_options.max_bytes = *scan_limit;
+        scan_options.timeout.reset();
+        scan_options.stop_when_ready = false;
+        scan_options.list_parts = !extracting && !analyze;
+    }
+    scan_options.wait_private = wants_private;
+    const uint64_t delay_probe_bytes = scan_limit && *scan_limit != UINT64_MAX ? *scan_limit : 16 * 1024 * 1024;
+    const Catalog catalog = scan_catalog(files, options, scan_options, extracting ? Warning([](const std::string&) {}) : warn);
     std::cout << catalog.format << " service " << catalog.service << '\n';
     options.initial_ts_av = catalog.initial_ts_av;
     if (analyze) {
@@ -596,7 +725,7 @@ int run(const std::vector<std::string>& args) {
         for (const auto& t : catalog.tracks)
             if (t.format.kind == 'a' && (!audio || *audio == t.absolute)) wanted.insert(t.absolute);
         if (wanted.empty()) throw std::runtime_error("No matching audio track for analysis");
-        return print_delays(measure(files, options, catalog, video, wanted)) ? (damaged ? 2 : 0) : 3;
+        return print_delays(measure(files, options, catalog, video, wanted, delay_probe_bytes)) ? (damaged ? 2 : 0) : 3;
     }
     if (!extracting) {
         if (catalog.services.size() > 1) {
@@ -605,11 +734,14 @@ int run(const std::vector<std::string>& args) {
             std::cout << '\n';
         }
         list_tracks(catalog.tracks, scan, !scan);
-        if (!scan) std::cout << "Quick probe: " << catalog.bytes_read << " bytes read. Use --scan for the whole recording.\n";
+        if (scan_options.max_bytes != UINT64_MAX)
+            std::cout << "Probe: " << catalog.bytes_read << " bytes read. Use --scan=SIZE or --scan=-1 for more.\n";
         if (warnings) std::cerr << warnings << " reader warning(s)\n";
         return damaged ? 2 : 0;
     }
-    auto plans = plan_outputs(files, catalog.tracks, std::move(requests), automatic);
+    const auto missing_hint = scan_options.max_bytes != UINT64_MAX
+        ? std::optional<uint64_t>(scan_options.max_bytes) : std::nullopt;
+    auto plans = plan_outputs(files, catalog.tracks, std::move(requests), automatic, false, missing_hint);
     std::set<unsigned> wanted;
     bool has_audio = false;
     const bool supported_video = std::any_of(catalog.tracks.begin(), catalog.tracks.end(), [&](const Track& t) {
@@ -626,7 +758,7 @@ int run(const std::vector<std::string>& args) {
     if ((keep || video) && !has_audio) throw std::runtime_error("Expected an audio output");
     Delays delays;
     if (!wanted.empty()) {
-        delays = measure(files, options, catalog, video, wanted);
+        delays = measure(files, options, catalog, video, wanted, delay_probe_bytes);
         if (!print_delays(delays)) return 3;
     }
     Outputs outputs;

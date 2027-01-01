@@ -231,6 +231,7 @@ MmtsResult Parser::read(InputReader& input, Bytes initial, const ReadLimits& lim
         const auto request = static_cast<size_t>(std::min<uint64_t>(block, limits.bytes - result_.bytes));
         const size_t got = input.read({buffer.data() + size, request});
         result_.bytes += got; size += got; eof = input.eof();
+        if (limits.on_progress) limits.on_progress(result_.bytes);
     }
     if (size && options_.check) options_.check->event("TLV_TRAILING_BYTES", base, -1, false);
     else if (size) warning_("Incomplete trailing TLV packet ignored");

@@ -156,6 +156,7 @@ bool Demuxer::read(const InputFiles& files, const ReadLimits& limits) {
         const size_t count = input.read({buffer.data() + remaining, request});
         eof = input.eof();
         bytes_read_ += count;
+        if (limits.on_progress) limits.on_progress(bytes_read_);
         const size_t size = remaining + count;
         size_t pos = 0;
         if (!packet_size_) {

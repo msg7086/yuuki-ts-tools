@@ -15,6 +15,7 @@ public:
     explicit InputFiles(std::vector<std::filesystem::path> paths);
     const std::filesystem::path& first() const { return paths_.front(); }
     bool joined() const { return paths_.size() > 1; }
+    uint64_t total_size() const;
     bool contains(const std::filesystem::path& path) const;
     std::string location(uint64_t offset) const;
 private:

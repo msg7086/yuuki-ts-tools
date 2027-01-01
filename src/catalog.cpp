@@ -28,7 +28,7 @@ std::string aac_properties(const AacLayout& a) {
 }
 
 struct TrackProbe {
-    CatalogMode mode;
+    const ScanOptions& options;
     const Warning& warn;
     std::vector<Track> tracks;
     std::map<char, unsigned> counts;
@@ -38,7 +38,7 @@ struct TrackProbe {
     struct ScanPart { size_t track, part; AacLayout layout; };
     std::vector<ScanPart> scan_parts;
 
-    TrackProbe(CatalogMode mode, const Warning& warn) : mode(mode), warn(warn) {}
+    TrackProbe(const ScanOptions& options, const Warning& warn) : options(options), warn(warn) {}
 
     void print_part(const ScanPart& p) const {
         std::cout << "a" << tracks[p.track].by_type << ": part " << p.part + 1 << ", " << aac_properties(p.layout);
@@ -54,7 +54,7 @@ struct TrackProbe {
                 auto& t = tracks[index];
                 if (t.properties.empty() && layout.rate) t.properties = aac_properties(layout);
                 ++t.audio_parts;
-                if (mode == CatalogMode::scan) {
+                if (options.list_parts) {
                     ScanPart row{index, part, layout};
                     if (t.format.framing == Framing::latm_element) scan_parts.push_back(row);
                     else print_part(row);
@@ -75,17 +75,17 @@ struct TrackProbe {
             }
             if (it->info.language.empty()) it->info.language = info.language;
             const size_t index = size_t(it - tracks.begin());
-            if (mode != CatalogMode::inventory && it->format.is_aac()) {
-                if (mode == CatalogMode::quick && !it->properties.empty()) continue;
+            if (it->format.is_aac()) {
+                if (!options.list_parts && !it->properties.empty()) continue;
                 probing.emplace(info.pid, index);
                 configure_audio(index);
-            } else if (mode != CatalogMode::inventory && it->properties.empty() &&
+            } else if (it->properties.empty() &&
                        (it->format.suffix == ".h264" || it->format.suffix == ".hevc")) {
                 probing.emplace(info.pid, index);
                 video.try_emplace(index, it->format.suffix == ".hevc", it->format.framing == Framing::nal_lengths);
             } else if (info.asset_type.empty() && ((info.type == 6 && it->format.kind == '?') ||
-                       ((info.type == 2 || info.type == 15 || (mode != CatalogMode::inventory && (info.type == 0x81 ||
-                          (info.hdmv && info.type >= 0x80 && info.type <= 0x86)))) && it->properties.empty()))) {
+                       ((info.type == 2 || info.type == 15 || info.type == 0x81 ||
+                          (info.hdmv && info.type >= 0x80 && info.type <= 0x86)) && it->properties.empty()))) {
                 probing.emplace(info.pid, index);
             }
         }
@@ -99,7 +99,7 @@ struct TrackProbe {
         auto& track = tracks[index];
         if (const auto it = audio.find(index); it != audio.end()) {
             it->second->write(bytes, time);
-            if (mode == CatalogMode::scan) return;
+            if (options.list_parts) return;
         } else if (auto v = video.find(index); v != video.end()) {
             track.properties = v->second.read(bytes);
         } else if (track.format.kind != '?') {
@@ -117,17 +117,19 @@ struct TrackProbe {
         if (it != probing.end() && video.contains(it->second)) video.at(it->second).reset();
     }
     bool ready() const {
-        // Sparse private streams and infrequent video parameter sets do not extend a quick probe.
+        // Sparse private streams and infrequent video parameter sets do not extend a quick probe
+        // unless the caller explicitly requested a private subtitle track.
         return !tracks.empty() && std::none_of(probing.begin(), probing.end(), [&](const auto& entry) {
-            return tracks[entry.second].format.kind != '?' && !video.contains(entry.second);
+            const auto kind = tracks[entry.second].format.kind;
+            return (kind != '?' || options.wait_private) && !video.contains(entry.second);
         });
     }
 };
 }
 
-Catalog scan_catalog(const InputFiles& input, TransportOptions options, CatalogMode mode, const Warning& warn) {
-    TrackProbe probe(mode, warn);
-    if (mode == CatalogMode::scan) {
+Catalog scan_catalog(const InputFiles& input, TransportOptions options, const ScanOptions& scan, const Warning& warn) {
+    TrackProbe probe(scan, warn);
+    if (scan.list_parts) {
         // Use the same validated pre-PMT A/V routes as demux, without a second full scan.
         std::vector<StreamInfo> first_table;
         ElementaryConsumer tables{
@@ -146,40 +148,39 @@ Catalog scan_catalog(const InputFiles& input, TransportOptions options, CatalogM
         [&](uint16_t pid, Bytes b, const PacketTime& time) { probe.unit(pid, b, time); }};
     Demuxer reader(options, warn, {}, &inventory);
     ReadLimits limits;
-    if (mode == CatalogMode::quick) {
-        limits.bytes = 16 * 1024 * 1024;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    limits.bytes = scan.max_bytes;
+    if (scan.timeout || scan.stop_when_ready) {
+        const auto deadline = scan.timeout ? std::optional(std::chrono::steady_clock::now() + *scan.timeout) : std::nullopt;
         limits.stop = [&, deadline] {
-            return probe.ready() || std::chrono::steady_clock::now() >= deadline;
+            return (scan.stop_when_ready && probe.ready()) ||
+                   (deadline && std::chrono::steady_clock::now() >= *deadline);
         };
     }
     const bool eof = reader.read(input, limits);
     for (const auto& part : probe.scan_parts) probe.print_part(part);
     if (probe.tracks.empty()) {
-        if (mode == CatalogMode::quick)
-            throw std::runtime_error("No track table for the selected service in quick probe (" +
-                                     std::to_string(reader.bytes_read()) + " bytes read). Try --scan");
+        if (scan.max_bytes != UINT64_MAX)
+            throw std::runtime_error("No track table for the selected service in probe (" +
+                                     std::to_string(reader.bytes_read()) + " bytes read). Try --scan=SIZE or --scan=-1");
         throw std::runtime_error("No matching program or tracks found");
     }
-    if (mode != CatalogMode::inventory) {
-        // A UHD picture can occupy more than the entire quick probe. Its SPS and the
-        // following NAL may already be complete inside the still-open PES.
-        if (!eof) {
-            for (auto [pid, index] : probe.probing) {
-                auto v = probe.video.find(index);
-                if (v == probe.video.end()) continue;
-                const auto prefix = reader.pending_pes_payload(pid);
-                if (!prefix.empty()) probe.tracks[index].properties = v->second.read(prefix);
-            }
+    // A UHD picture can occupy more than the entire probe. Its SPS and the
+    // following NAL may already be complete inside the still-open PES.
+    if (!eof) {
+        for (auto [pid, index] : probe.probing) {
+            auto v = probe.video.find(index);
+            if (v == probe.video.end()) continue;
+            const auto prefix = reader.pending_pes_payload(pid);
+            if (!prefix.empty()) probe.tracks[index].properties = v->second.read(prefix);
         }
-        for (auto& [index, v] : probe.video) {
-            auto& properties = probe.tracks[index].properties;
-            if (properties.empty()) properties = v.finish(eof);
-            if (properties.empty()) properties = "resolution unknown, frame rate unknown";
-        }
-        for (auto& t : probe.tracks)
-            if (t.format.is_aac() && t.properties.empty()) t.properties = "sample rate and channel layout unknown";
     }
+    for (auto& [index, v] : probe.video) {
+        auto& properties = probe.tracks[index].properties;
+        if (properties.empty()) properties = v.finish(eof);
+        if (properties.empty()) properties = "resolution unknown, frame rate unknown";
+    }
+    for (auto& t : probe.tracks)
+        if (t.format.is_aac() && t.properties.empty()) t.properties = "sample rate and channel layout unknown";
     const char* name = reader.packet_size() < 0 ? "MMTS" : reader.packet_size() == 192 ? "M2TS" : "TS";
     return {std::move(probe.tracks), name, reader.service().value(), reader.initial_ts_av(),
             reader.services(), reader.bytes_read()};

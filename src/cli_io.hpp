@@ -10,6 +10,7 @@ std::string utf8(const std::filesystem::path& path);
 std::filesystem::path path_from_utf8(const std::string& text);
 unsigned number(std::string_view text, unsigned maximum);
 bool same_path(const std::filesystem::path& a, const std::filesystem::path& b);
+bool is_terminal(const std::ostream& out);
 
 enum class Severity { error, warning };
 struct DiagnosticLabel {

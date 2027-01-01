@@ -31,6 +31,13 @@ bool InputFiles::contains(const fs::path& path) const {
     return std::any_of(paths_.begin(), paths_.end(), [&](const auto& member) { return same_path(member, path); });
 }
 
+uint64_t InputFiles::total_size() const {
+    if (joined()) return ends_.empty() ? 0 : ends_.back();
+    const auto size = fs::file_size(paths_.front());
+    const uint64_t bounded = std::min<uint64_t>(size, end_);
+    return bounded > begin_ ? bounded - begin_ : 0;
+}
+
 std::string InputFiles::location(uint64_t offset) const {
     if (!joined()) return {};
     const auto it = std::upper_bound(ends_.begin(), ends_.end(), offset);
