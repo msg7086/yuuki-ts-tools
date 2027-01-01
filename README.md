@@ -1,3 +1,11 @@
+# Nothing to read here.
+
+# No support from author.
+
+# Take your best guess and use it at your own risk.
+
+-----
+
 # TS Tools
 
 `tst` 从本地 TS、M2TS、MMTS 录制和 Blu-ray 播放列表中列轨并拆流。`ts2ass` 从广播录制中提取字幕，支持批量导出 ASS。两个命令共享 TS Tools 的传输读取器和输出文件管理。运行时无需 FFmpeg。
